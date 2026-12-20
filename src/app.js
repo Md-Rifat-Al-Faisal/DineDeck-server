@@ -4,6 +4,8 @@ import { toNodeHandler } from "better-auth/node";
 import { env } from "./config/env.js";
 import { isDBConnected } from "./config/db.js";
 import { getAuth } from "./config/auth.js";
+import { requireAuth } from "./middlewares/authMiddleware.js";
+import { requireRole } from "./middlewares/roleMiddleware.js";
 
 const app = express();
 
@@ -36,6 +38,25 @@ app.get("/api/health", (req, res) => {
     database: isDBConnected() ? "connected" : "disconnected",
     environment: env.nodeEnv,
     timestamp: new Date().toISOString(),
+  });
+});
+
+app.get("/api/me", requireAuth, (req, res) => {
+  res.status(200).json({
+    success: true,
+    data: req.user,
+  });
+});
+
+app.get("/api/admin/health", requireAuth, requireRole("admin"), (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: "Admin access verified",
+    data: {
+      id: req.user.id,
+      email: req.user.email,
+      role: req.user.role,
+    },
   });
 });
 
