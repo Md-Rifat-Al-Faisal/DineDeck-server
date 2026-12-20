@@ -1,6 +1,7 @@
 import app from "./src/app.js";
 import { env } from "./src/config/env.js";
 import { connectDB, closeDB } from "./src/config/db.js";
+import { initAuth } from "./src/config/auth.js";
 
 let server = null;
 let isShuttingDown = false;
@@ -25,6 +26,7 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 async function startServer() {
   try {
     await connectDB();
+    initAuth();
 
     server = app.listen(env.port, () => {
       console.log(`DineDeck server running on http://localhost:${env.port}`);

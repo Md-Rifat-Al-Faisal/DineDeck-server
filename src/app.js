@@ -1,7 +1,9 @@
 import express from "express";
 import cors from "cors";
+import { toNodeHandler } from "better-auth/node";
 import { env } from "./config/env.js";
 import { isDBConnected } from "./config/db.js";
+import { getAuth } from "./config/auth.js";
 
 const app = express();
 
@@ -10,6 +12,11 @@ app.use(
     origin: env.clientUrl,
     credentials: true,
   })
+);
+
+// BetterAuth must be mounted before express.json() consumes the request stream
+app.all("/api/auth/{*any}", (req, res, next) =>
+  toNodeHandler(getAuth())(req, res, next)
 );
 
 app.use(express.json());
