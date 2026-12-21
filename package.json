@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "node --watch server.js",
     "start": "node server.js",
-    "seed:admin": "node src/utils/seedAdmin.js"
+    "seed:admin": "node src/utils/seedAdmin.js",
+    "seed:categories": "node src/utils/seedCategories.js"
   },
   "dependencies": {
     "@better-auth/mongo-adapter": "^1.7.31",
