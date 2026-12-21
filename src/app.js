@@ -8,6 +8,7 @@ import { requireAuth } from "./middlewares/authMiddleware.js";
 import { requireRole } from "./middlewares/roleMiddleware.js";
 import userRoutes from "./routes/userRoutes.js";
 import categoryRoutes from "./routes/categoryRoutes.js";
+import packageRoutes from "./routes/packageRoutes.js";
 
 const app = express();
 
@@ -64,6 +65,7 @@ app.get("/api/admin/health", requireAuth, requireRole("admin"), (req, res) => {
 
 app.use("/api/users", userRoutes);
 app.use("/api/categories", categoryRoutes);
+app.use("/api/packages", packageRoutes);
 
 // 404 fallback for unmatched routes
 app.use((req, res) => {
