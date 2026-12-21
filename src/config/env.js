@@ -13,4 +13,8 @@ export const env = {
   adminName: process.env.ADMIN_NAME || "DineDeck Admin",
   adminEmail: process.env.ADMIN_EMAIL || "admin@dinedeck.com",
   adminPassword: process.env.ADMIN_PASSWORD || "",
+  serverUrl: process.env.SERVER_URL || "http://localhost:5000",
+  sslcommerzStoreId: process.env.SSLCOMMERZ_STORE_ID || "",
+  sslcommerzStorePassword: process.env.SSLCOMMERZ_STORE_PASSWORD || "",
+  sslcommerzIsLive: process.env.SSLCOMMERZ_IS_LIVE === "true",
 };
