@@ -620,3 +620,203 @@ export async function deletePackage(req, res, next) {
     next(error);
   }
 }
+
+export async function listPublicPackages(req, res, next) {
+  try {
+    const db = getDB();
+    const filter = {
+      isActive: true,
+      isDeleted: { $ne: true },
+    };
+
+    const parsedPage = Number.parseInt(req.query.page, 10);
+    const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : 1;
+
+    const parsedLimit = Number.parseInt(req.query.limit, 10);
+    const limit =
+      Number.isFinite(parsedLimit) && parsedLimit >= 1
+        ? Math.min(parsedLimit, 50)
+        : 9;
+    const skip = (page - 1) * limit;
+
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
+    if (search) {
+      filter.name = { $regex: escapeRegex(search), $options: "i" };
+    }
+
+    const categoryParam =
+      typeof req.query.category === "string" ? req.query.category.trim() : "";
+    if (categoryParam) {
+      if (ObjectId.isValid(categoryParam)) {
+        filter.categoryId = {
+          $in: [categoryParam, new ObjectId(categoryParam)],
+        };
+      } else {
+        const matchedCategory = await db
+          .collection("categories")
+          .findOne({ slug: categoryParam.toLowerCase(), isActive: true });
+
+        if (!matchedCategory) {
+          return res.status(200).json({
+            success: true,
+            data: [],
+            pagination: {
+              total: 0,
+              page,
+              limit,
+              totalPages: 0,
+            },
+          });
+        }
+
+        filter.categoryId = {
+          $in: [String(matchedCategory._id), matchedCategory._id],
+        };
+      }
+    }
+
+    const priceFilter = {};
+    if (req.query.minPrice !== undefined && req.query.minPrice !== "") {
+      const minPrice = Number(req.query.minPrice);
+      if (Number.isFinite(minPrice) && minPrice >= 0) {
+        priceFilter.$gte = minPrice;
+      }
+    }
+    if (req.query.maxPrice !== undefined && req.query.maxPrice !== "") {
+      const maxPrice = Number(req.query.maxPrice);
+      if (Number.isFinite(maxPrice) && maxPrice >= 0) {
+        priceFilter.$lte = maxPrice;
+      }
+    }
+    if (Object.keys(priceFilter).length > 0) {
+      filter.pricePerPerson = priceFilter;
+    }
+
+    if (req.query.featured === "true") {
+      filter.isFeatured = true;
+    }
+
+    let sortStage = { createdAt: -1 };
+    if (req.query.sort === "price_asc") {
+      sortStage = { pricePerPerson: 1, createdAt: -1 };
+    } else if (req.query.sort === "price_desc") {
+      sortStage = { pricePerPerson: -1, createdAt: -1 };
+    }
+
+    const packagesCollection = db.collection("packages");
+    const [packagesList, total] = await Promise.all([
+      packagesCollection
+        .find(filter)
+        .sort(sortStage)
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      packagesCollection.countDocuments(filter),
+    ]);
+
+    const data = await enrichPackages(packagesList);
+
+    res.status(200).json({
+      success: true,
+      data,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function getPublicPackageById(req, res, next) {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid package ID",
+      });
+    }
+
+    const db = getDB();
+    const pkg = await db.collection("packages").findOne({
+      _id: new ObjectId(id),
+      isActive: true,
+      isDeleted: { $ne: true },
+    });
+
+    if (!pkg) {
+      return res.status(404).json({
+        success: false,
+        message: "Catering package not found",
+      });
+    }
+
+    const categoryIdStr = String(pkg.categoryId);
+    const managerIdStr = String(pkg.managerId);
+
+    const managerQuery = ObjectId.isValid(managerIdStr)
+      ? { $or: [{ _id: new ObjectId(managerIdStr) }, { id: managerIdStr }] }
+      : { $or: [{ _id: managerIdStr }, { id: managerIdStr }] };
+
+    const [categoryDoc, managerDoc, reviewAgg] = await Promise.all([
+      ObjectId.isValid(categoryIdStr)
+        ? db
+            .collection("categories")
+            .findOne({ _id: new ObjectId(categoryIdStr) })
+        : null,
+      db.collection("user").findOne(managerQuery),
+      db
+        .collection("reviews")
+        .aggregate([
+          { $match: { packageId: { $in: [pkg._id, String(pkg._id)] } } },
+          {
+            $group: {
+              _id: null,
+              averageRating: { $avg: "$rating" },
+              reviewCount: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    const baseFormatted = formatPackage(pkg, categoryDoc, managerDoc);
+    const fullManagerInfo = managerDoc
+      ? {
+          id: String(managerDoc._id),
+          name: managerDoc.name || "",
+          email: managerDoc.email || "",
+          phone: managerDoc.phone || "",
+          address: managerDoc.address || "",
+          businessName: managerDoc.businessName || "",
+          businessDescription: managerDoc.businessDescription || "",
+          businessImage: managerDoc.businessImage || "",
+        }
+      : null;
+
+    const reviewRow = reviewAgg[0];
+    const ratingSummary = {
+      averageRating:
+        reviewRow && typeof reviewRow.averageRating === "number"
+          ? Math.round(reviewRow.averageRating * 10) / 10
+          : 0,
+      reviewCount: reviewRow ? reviewRow.reviewCount : 0,
+    };
+
+    res.status(200).json({
+      success: true,
+      data: {
+        ...baseFormatted,
+        manager: fullManagerInfo,
+        ratingSummary,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
