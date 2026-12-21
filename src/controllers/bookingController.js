@@ -1,6 +1,16 @@
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/db.js";
 
+const NEXT_EVENT_STATUS = {
+  confirmed: "preparation",
+  preparation: "in_progress",
+  in_progress: "completed",
+};
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function buildUserLookupQuery(userId) {
   return ObjectId.isValid(userId)
     ? { $or: [{ _id: new ObjectId(userId) }, { id: userId }] }
@@ -447,6 +457,436 @@ export async function cancelMyBooking(req, res, next) {
       success: true,
       message: "Booking cancelled successfully",
       data: enriched,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function listManagerBookings(req, res, next) {
+  try {
+    const filter = { managerId: req.user.id };
+
+    if (req.query.view === "events") {
+      filter.status = {
+        $in: ["confirmed", "preparation", "in_progress", "completed"],
+      };
+    } else if (req.query.view === "requests") {
+      filter.status = { $in: ["pending", "rejected", "cancelled"] };
+    }
+
+    const status =
+      typeof req.query.status === "string" ? req.query.status.trim() : "";
+    if (status) {
+      filter.status = status;
+    }
+
+    const paymentStatus =
+      typeof req.query.paymentStatus === "string"
+        ? req.query.paymentStatus.trim()
+        : "";
+    if (paymentStatus) {
+      filter.paymentStatus = paymentStatus;
+    }
+
+    const rows = await getDB()
+      .collection("bookings")
+      .find(filter)
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const data = await enrichBookings(rows);
+
+    res.status(200).json({
+      success: true,
+      count: data.length,
+      data,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function respondToBookingRequest(req, res, next) {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const bookingsCollection = getDB().collection("bookings");
+    const booking = await bookingsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    if (String(booking.managerId) !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: you can only respond to bookings for your packages",
+      });
+    }
+
+    if (booking.status !== "pending") {
+      return res.status(400).json({
+        success: false,
+        message: "Only pending booking requests can be accepted or rejected",
+      });
+    }
+
+    const action = req.body?.action;
+    if (action !== "accept" && action !== "reject") {
+      return res.status(400).json({
+        success: false,
+        message: 'Action must be either "accept" or "reject"',
+      });
+    }
+
+    const nextStatus = action === "accept" ? "confirmed" : "rejected";
+    const note =
+      typeof req.body?.note === "string" ? req.body.note.trim() : "";
+    const defaultNote =
+      action === "accept"
+        ? "Booking request accepted by manager"
+        : "Booking request rejected by manager";
+    const now = new Date();
+
+    const updated = await bookingsCollection.findOneAndUpdate(
+      { _id: booking._id, status: "pending" },
+      {
+        $set: {
+          status: nextStatus,
+          updatedAt: now,
+        },
+        $push: {
+          statusHistory: {
+            status: nextStatus,
+            changedBy: req.user.id,
+            note: note || defaultNote,
+            timestamp: now,
+          },
+        },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (!updated) {
+      return res.status(400).json({
+        success: false,
+        message: "Only pending booking requests can be accepted or rejected",
+      });
+    }
+
+    const [enriched] = await enrichBookings([updated]);
+
+    res.status(200).json({
+      success: true,
+      message: `Booking request ${nextStatus} successfully`,
+      data: enriched,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function updateEventStatus(req, res, next) {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const bookingsCollection = getDB().collection("bookings");
+    const booking = await bookingsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    if (String(booking.managerId) !== req.user.id) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: you can only update events for your packages",
+      });
+    }
+
+    const status =
+      typeof req.body?.status === "string" ? req.body.status.trim() : "";
+    const expectedNext = NEXT_EVENT_STATUS[booking.status];
+
+    if (!expectedNext || status !== expectedNext) {
+      return res.status(400).json({
+        success: false,
+        message: expectedNext
+          ? `Invalid status transition: from "${booking.status}" next status must be "${expectedNext}"`
+          : `Invalid status transition from "${booking.status}"`,
+      });
+    }
+
+    const note =
+      typeof req.body?.note === "string" ? req.body.note.trim() : "";
+    const now = new Date();
+
+    const setFields = {
+      status,
+      updatedAt: now,
+    };
+    if (status === "completed") {
+      setFields.completedAt = now;
+    }
+
+    const updated = await bookingsCollection.findOneAndUpdate(
+      { _id: booking._id, status: booking.status },
+      {
+        $set: setFields,
+        $push: {
+          statusHistory: {
+            status,
+            changedBy: req.user.id,
+            note: note || `Event status updated to ${status}`,
+            timestamp: now,
+          },
+        },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (!updated) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid status transition",
+      });
+    }
+
+    const [enriched] = await enrichBookings([updated]);
+
+    res.status(200).json({
+      success: true,
+      message: `Event status updated to ${status}`,
+      data: enriched,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function listAdminBookings(req, res, next) {
+  try {
+    const db = getDB();
+    const filter = {};
+
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
+    if (search) {
+      const matchedUsers = await db
+        .collection("user")
+        .find({ name: { $regex: escapeRegex(search), $options: "i" } })
+        .toArray();
+
+      if (matchedUsers.length === 0) {
+        return res.status(200).json({
+          success: true,
+          count: 0,
+          data: [],
+        });
+      }
+
+      const matchedUserIds = [
+        ...new Set(
+          matchedUsers
+            .flatMap((u) => [String(u._id), u.id])
+            .filter(Boolean)
+        ),
+      ];
+      filter.customerId = { $in: matchedUserIds };
+    }
+
+    const managerId =
+      typeof req.query.managerId === "string" ? req.query.managerId.trim() : "";
+    if (managerId) {
+      filter.managerId = managerId;
+    }
+
+    const status =
+      typeof req.query.status === "string" ? req.query.status.trim() : "";
+    if (status) {
+      filter.status = status;
+    }
+
+    const paymentStatus =
+      typeof req.query.paymentStatus === "string"
+        ? req.query.paymentStatus.trim()
+        : "";
+    if (paymentStatus) {
+      filter.paymentStatus = paymentStatus;
+    }
+
+    const eventDateParam =
+      typeof req.query.eventDate === "string" ? req.query.eventDate.trim() : "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(eventDateParam)) {
+      const dayStart = new Date(`${eventDateParam}T00:00:00.000Z`);
+      const dayEnd = new Date(`${eventDateParam}T23:59:59.999Z`);
+      if (!Number.isNaN(dayStart.getTime())) {
+        filter.eventDate = { $gte: dayStart, $lte: dayEnd };
+      }
+    } else {
+      const dateRange = {};
+      if (typeof req.query.dateFrom === "string" && req.query.dateFrom.trim()) {
+        const from = new Date(req.query.dateFrom.trim());
+        if (!Number.isNaN(from.getTime())) {
+          dateRange.$gte = from;
+        }
+      }
+      if (typeof req.query.dateTo === "string" && req.query.dateTo.trim()) {
+        const to = new Date(req.query.dateTo.trim());
+        if (!Number.isNaN(to.getTime())) {
+          dateRange.$lte = to;
+        }
+      }
+      if (Object.keys(dateRange).length > 0) {
+        filter.eventDate = dateRange;
+      }
+    }
+
+    const rows = await db
+      .collection("bookings")
+      .find(filter)
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const data = await enrichBookings(rows);
+
+    res.status(200).json({
+      success: true,
+      count: data.length,
+      data,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function moderateBookingByAdmin(req, res, next) {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID",
+      });
+    }
+
+    const bookingsCollection = getDB().collection("bookings");
+    const booking = await bookingsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found",
+      });
+    }
+
+    const action = req.body?.action;
+    const note =
+      typeof req.body?.note === "string" ? req.body.note.trim() : "";
+    const now = new Date();
+
+    if (action === "cancel") {
+      if (booking.paymentStatus === "paid") {
+        return res.status(400).json({
+          success: false,
+          message: "Cannot cancel a booking that has already been paid",
+        });
+      }
+
+      if (booking.status === "cancelled") {
+        return res.status(400).json({
+          success: false,
+          message: "Booking is already cancelled",
+        });
+      }
+
+      const updated = await bookingsCollection.findOneAndUpdate(
+        { _id: booking._id },
+        {
+          $set: {
+            status: "cancelled",
+            updatedAt: now,
+          },
+          $push: {
+            statusHistory: {
+              status: "cancelled",
+              changedBy: req.user.id,
+              note: note || "Cancelled by admin moderation",
+              timestamp: now,
+            },
+          },
+        },
+        { returnDocument: "after" }
+      );
+
+      const [enriched] = await enrichBookings([updated]);
+      return res.status(200).json({
+        success: true,
+        message: "Booking cancelled by admin",
+        data: enriched,
+      });
+    }
+
+    if (action === "note") {
+      if (!note) {
+        return res.status(400).json({
+          success: false,
+          message: "A moderation note is required",
+        });
+      }
+
+      const updated = await bookingsCollection.findOneAndUpdate(
+        { _id: booking._id },
+        {
+          $set: { updatedAt: now },
+          $push: {
+            statusHistory: {
+              status: booking.status,
+              changedBy: req.user.id,
+              note: `[Admin Note] ${note}`,
+              timestamp: now,
+            },
+          },
+        },
+        { returnDocument: "after" }
+      );
+
+      const [enriched] = await enrichBookings([updated]);
+      return res.status(200).json({
+        success: true,
+        message: "Admin moderation note added",
+        data: enriched,
+      });
+    }
+
+    return res.status(400).json({
+      success: false,
+      message: 'Action must be either "cancel" or "note"',
     });
   } catch (error) {
     next(error);
