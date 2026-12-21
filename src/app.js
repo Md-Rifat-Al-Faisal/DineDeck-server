@@ -6,6 +6,7 @@ import { isDBConnected } from "./config/db.js";
 import { getAuth } from "./config/auth.js";
 import { requireAuth } from "./middlewares/authMiddleware.js";
 import { requireRole } from "./middlewares/roleMiddleware.js";
+import userRoutes from "./routes/userRoutes.js";
 
 const app = express();
 
@@ -59,6 +60,8 @@ app.get("/api/admin/health", requireAuth, requireRole("admin"), (req, res) => {
     },
   });
 });
+
+app.use("/api/users", userRoutes);
 
 // 404 fallback for unmatched routes
 app.use((req, res) => {
