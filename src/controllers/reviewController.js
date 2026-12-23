@@ -3,7 +3,7 @@ import { getDB } from "../config/db.js";
 
 let indexReady = false;
 
-async function ensureReviewIndex() {
+export async function ensureReviewIndex() {
   if (indexReady) return;
   await getDB()
     .collection("reviews")
@@ -11,7 +11,7 @@ async function ensureReviewIndex() {
   indexReady = true;
 }
 
-function formatReview(doc, customerDoc) {
+function formatPrivateReview(doc, customerDoc) {
   return {
     id: String(doc._id),
     bookingId: String(doc.bookingId),
@@ -32,7 +32,24 @@ function formatReview(doc, customerDoc) {
   };
 }
 
-async function enrichReviews(list) {
+function formatPublicReview(doc, customerDoc) {
+  return {
+    id: String(doc._id),
+    packageId: String(doc.packageId),
+    packageNameSnapshot: doc.packageNameSnapshot || "",
+    rating: doc.rating,
+    comment: doc.comment,
+    customer: {
+      name: customerDoc?.name || "Verified Customer",
+      image: customerDoc?.image || "",
+    },
+    createdAt: doc.createdAt || null,
+  };
+}
+
+async function enrichReviews(list, options = {}) {
+  const { publicView = false } = options;
+
   if (!list.length) {
     return [];
   }
@@ -48,15 +65,18 @@ async function enrichReviews(list) {
   const customers = uniqueCustomerIds.length
     ? await db
         .collection("user")
-        .find({
-          $or: [
-            ...(customerObjectIds.length
-              ? [{ _id: { $in: customerObjectIds } }]
-              : []),
-            { _id: { $in: uniqueCustomerIds } },
-            { id: { $in: uniqueCustomerIds } },
-          ],
-        })
+        .find(
+          {
+            $or: [
+              ...(customerObjectIds.length
+                ? [{ _id: { $in: customerObjectIds } }]
+                : []),
+              { _id: { $in: uniqueCustomerIds } },
+              { id: { $in: uniqueCustomerIds } },
+            ],
+          },
+          { projection: { name: 1, image: 1, id: 1 } }
+        )
         .toArray()
     : [];
 
@@ -68,8 +88,9 @@ async function enrichReviews(list) {
     }
   }
 
+  const formatter = publicView ? formatPublicReview : formatPrivateReview;
   return list.map((doc) =>
-    formatReview(doc, customerMap[String(doc.customerId)] || null)
+    formatter(doc, customerMap[String(doc.customerId)] || null)
   );
 }
 
@@ -144,7 +165,6 @@ export async function createReview(req, res, next) {
       });
     }
 
-    // Verified Review Guard 1: Booking ownership
     if (String(booking.customerId) !== req.user.id) {
       return res.status(403).json({
         success: false,
@@ -152,7 +172,6 @@ export async function createReview(req, res, next) {
       });
     }
 
-    // Verified Review Guard 2: Catering event must be completed
     if (booking.status !== "completed") {
       return res.status(400).json({
         success: false,
@@ -160,7 +179,6 @@ export async function createReview(req, res, next) {
       });
     }
 
-    // Verified Review Guard 3: Payment must be completed
     if (booking.paymentStatus !== "paid") {
       return res.status(400).json({
         success: false,
@@ -171,7 +189,6 @@ export async function createReview(req, res, next) {
     const normalizedBookingId = String(booking._id);
     const reviewsCollection = db.collection("reviews");
 
-    // Verified Review Guard 4: One review per booking
     const existingReview = await reviewsCollection.findOne({
       bookingId: normalizedBookingId,
     });
@@ -210,14 +227,78 @@ export async function createReview(req, res, next) {
       throw error;
     }
 
-    const [enrichedReview] = await enrichReviews([
-      { ...newReview, _id: result.insertedId },
-    ]);
+    const [enrichedReview] = await enrichReviews(
+      [{ ...newReview, _id: result.insertedId }],
+      { publicView: false }
+    );
 
     res.status(201).json({
       success: true,
       message: "Review submitted successfully",
       data: enrichedReview,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function listFeaturedReviews(req, res, next) {
+  try {
+    const db = getDB();
+    const parsedLimit = Number.parseInt(req.query.limit, 10);
+    const limit =
+      Number.isFinite(parsedLimit) && parsedLimit >= 1
+        ? Math.min(parsedLimit, 12)
+        : 6;
+
+    const candidateRows = await db
+      .collection("reviews")
+      .find({ rating: { $gte: 1, $lte: 5 } })
+      .sort({ rating: -1, createdAt: -1 })
+      .limit(limit * 3)
+      .toArray();
+
+    if (!candidateRows.length) {
+      return res.status(200).json({
+        success: true,
+        count: 0,
+        data: [],
+      });
+    }
+
+    const bookingObjectIds = candidateRows
+      .map((r) => String(r.bookingId))
+      .filter((id) => ObjectId.isValid(id))
+      .map((id) => new ObjectId(id));
+
+    const settledBookings = bookingObjectIds.length
+      ? await db
+          .collection("bookings")
+          .find(
+            {
+              _id: { $in: bookingObjectIds },
+              status: "completed",
+              paymentStatus: "paid",
+            },
+            { projection: { _id: 1 } }
+          )
+          .toArray()
+      : [];
+
+    const validBookingIds = new Set(
+      settledBookings.map((b) => String(b._id))
+    );
+
+    const verifiedRows = candidateRows
+      .filter((r) => validBookingIds.has(String(r.bookingId)))
+      .slice(0, limit);
+
+    const data = await enrichReviews(verifiedRows, { publicView: true });
+
+    res.status(200).json({
+      success: true,
+      count: data.length,
+      data,
     });
   } catch (error) {
     next(error);
@@ -234,7 +315,9 @@ export async function listPackageReviews(req, res, next) {
       });
     }
 
-    const filter = { packageId };
+    const filter = {
+      packageId: { $in: [packageId, new ObjectId(packageId)] },
+    };
     const [rows, ratingSummary] = await Promise.all([
       getDB()
         .collection("reviews")
@@ -244,7 +327,7 @@ export async function listPackageReviews(req, res, next) {
       getRatingSummary(filter),
     ]);
 
-    const data = await enrichReviews(rows);
+    const data = await enrichReviews(rows, { publicView: true });
 
     res.status(200).json({
       success: true,
@@ -265,7 +348,7 @@ export async function listMyReviews(req, res, next) {
       .sort({ createdAt: -1 })
       .toArray();
 
-    const data = await enrichReviews(rows);
+    const data = await enrichReviews(rows, { publicView: false });
 
     res.status(200).json({
       success: true,
@@ -289,7 +372,7 @@ export async function listManagerReviews(req, res, next) {
       getRatingSummary(filter),
     ]);
 
-    const data = await enrichReviews(rows);
+    const data = await enrichReviews(rows, { publicView: false });
 
     res.status(200).json({
       success: true,

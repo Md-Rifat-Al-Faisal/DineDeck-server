@@ -7,112 +7,164 @@ export async function getCustomerAnalytics(req, res, next) {
   try {
     const db = getDB();
     const bookings = db.collection("bookings");
+    const payments = db.collection("payments");
 
-    const [aggResult, upcomingDocs] = await Promise.all([
-      bookings
-        .aggregate([
-          { $match: { customerId: req.user.id } },
-          {
-            $facet: {
-              summary: [
-                {
-                  $group: {
-                    _id: null,
-                    totalBookings: { $sum: 1 },
-                    activeBookings: {
-                      $sum: {
-                        $cond: [
-                          {
-                            $in: [
-                              "$status",
-                              ["confirmed", "preparation", "in_progress"],
-                            ],
-                          },
-                          1,
-                          0,
-                        ],
+    const [bookingAggResult, paymentAggResult, recentDocs, upcomingDocs] =
+      await Promise.all([
+        bookings
+          .aggregate([
+            { $match: { customerId: req.user.id } },
+            {
+              $facet: {
+                summary: [
+                  {
+                    $group: {
+                      _id: null,
+                      totalBookings: { $sum: 1 },
+                      pendingRequests: {
+                        $sum: {
+                          $cond: [{ $eq: ["$status", "pending"] }, 1, 0],
+                        },
                       },
-                    },
-                    completedBookings: {
-                      $sum: {
-                        $cond: [{ $eq: ["$status", "completed"] }, 1, 0],
+                      confirmedBookings: {
+                        $sum: {
+                          $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0],
+                        },
                       },
-                    },
-                    pendingPaymentCount: {
-                      $sum: {
-                        $cond: [
-                          {
-                            $and: [
-                              { $eq: ["$status", "completed"] },
-                              { $ne: ["$paymentStatus", "paid"] },
-                            ],
-                          },
-                          1,
-                          0,
-                        ],
+                      activeBookings: {
+                        $sum: {
+                          $cond: [
+                            {
+                              $in: [
+                                "$status",
+                                ["confirmed", "preparation", "in_progress"],
+                              ],
+                            },
+                            1,
+                            0,
+                          ],
+                        },
                       },
-                    },
-                    totalSpent: {
-                      $sum: {
-                        $cond: [
-                          { $eq: ["$paymentStatus", "paid"] },
-                          "$totalAmount",
-                          0,
-                        ],
+                      completedBookings: {
+                        $sum: {
+                          $cond: [{ $eq: ["$status", "completed"] }, 1, 0],
+                        },
+                      },
+                      pendingPaymentCount: {
+                        $sum: {
+                          $cond: [
+                            {
+                              $and: [
+                                { $eq: ["$status", "completed"] },
+                                {
+                                  $not: [
+                                    {
+                                      $in: [
+                                        "$paymentStatus",
+                                        ["paid", "refunded"],
+                                      ],
+                                    },
+                                  ],
+                                },
+                              ],
+                            },
+                            1,
+                            0,
+                          ],
+                        },
                       },
                     },
                   },
-                },
-              ],
-              statusDistribution: [
-                { $group: { _id: "$status", count: { $sum: 1 } } },
-                { $project: { _id: 0, status: "$_id", count: 1 } },
-              ],
-              monthlySpending: [
-                { $match: { paymentStatus: "paid" } },
-                {
-                  $group: {
-                    _id: {
-                      $dateToString: {
-                        format: "%Y-%m",
-                        date: { $ifNull: ["$updatedAt", "$createdAt"] },
-                      },
-                    },
-                    amount: { $sum: "$totalAmount" },
-                    count: { $sum: 1 },
-                  },
-                },
-                { $sort: { _id: 1 } },
-                { $project: { _id: 0, month: "$_id", amount: 1, count: 1 } },
-              ],
+                ],
+                statusDistribution: [
+                  { $group: { _id: "$status", count: { $sum: 1 } } },
+                  { $project: { _id: 0, status: "$_id", count: 1 } },
+                ],
+              },
             },
-          },
-        ])
-        .toArray(),
-      bookings
-        .find({
-          customerId: req.user.id,
-          status: { $in: ["pending", "confirmed", "preparation", "in_progress"] },
-          eventDate: { $gte: new Date() },
-        })
-        .sort({ eventDate: 1 })
-        .limit(5)
-        .toArray(),
-    ]);
+          ])
+          .toArray(),
+        payments
+          .aggregate([
+            { $match: { customerId: req.user.id, status: "paid" } },
+            {
+              $facet: {
+                totals: [
+                  {
+                    $group: {
+                      _id: null,
+                      totalPaid: { $sum: "$amount" },
+                      paidTransactions: { $sum: 1 },
+                    },
+                  },
+                ],
+                monthlySpending: [
+                  {
+                    $group: {
+                      _id: {
+                        $dateToString: {
+                          format: "%Y-%m",
+                          date: { $ifNull: ["$paidAt", "$createdAt"] },
+                        },
+                      },
+                      amount: { $sum: "$amount" },
+                      count: { $sum: 1 },
+                    },
+                  },
+                  { $sort: { _id: 1 } },
+                  {
+                    $project: {
+                      _id: 0,
+                      month: "$_id",
+                      amount: 1,
+                      count: 1,
+                    },
+                  },
+                ],
+              },
+            },
+          ])
+          .toArray(),
+        bookings
+          .find({ customerId: req.user.id })
+          .sort({ createdAt: -1 })
+          .limit(6)
+          .toArray(),
+        bookings
+          .find({
+            customerId: req.user.id,
+            status: {
+              $in: ["pending", "confirmed", "preparation", "in_progress"],
+            },
+            eventDate: { $gte: new Date() },
+          })
+          .sort({ eventDate: 1 })
+          .limit(5)
+          .toArray(),
+      ]);
 
-    const facet = aggResult[0] || {};
-    const rawSummary = facet.summary?.[0] || {};
+    const bookingFacet = bookingAggResult[0] || {};
+    const rawSummary = bookingFacet.summary?.[0] || {};
+    const paymentFacet = paymentAggResult[0] || {};
+    const paymentTotals = paymentFacet.totals?.[0] || {};
+
+    const totalPaid = paymentTotals.totalPaid || 0;
 
     const summary = {
       totalBookings: rawSummary.totalBookings || 0,
+      pendingRequests: rawSummary.pendingRequests || 0,
+      confirmedBookings: rawSummary.confirmedBookings || 0,
       activeBookings: rawSummary.activeBookings || 0,
       completedBookings: rawSummary.completedBookings || 0,
       pendingPaymentCount: rawSummary.pendingPaymentCount || 0,
-      totalSpent: rawSummary.totalSpent || 0,
+      totalPaid,
+      totalSpent: totalPaid,
+      paidTransactions: paymentTotals.paidTransactions || 0,
     };
 
-    const statusDistribution = facet.statusDistribution || [];
-    const monthlySpending = facet.monthlySpending || [];
+    const statusDistribution = bookingFacet.statusDistribution || [];
+    const monthlySpending = paymentFacet.monthlySpending || [];
+    const recentBookings = recentDocs.map((doc) => formatBooking(doc));
     const upcomingEvents = upcomingDocs.map((doc) => formatBooking(doc));
 
     res.status(200).json({
@@ -121,6 +173,7 @@ export async function getCustomerAnalytics(req, res, next) {
         summary,
         statusDistribution,
         monthlySpending,
+        recentBookings,
         upcomingEvents,
       },
     });
@@ -157,6 +210,11 @@ export async function getManagerAnalytics(req, res, next) {
                         $cond: [{ $eq: ["$status", "pending"] }, 1, 0],
                       },
                     },
+                    confirmedBookings: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0],
+                      },
+                    },
                     activeEvents: {
                       $sum: {
                         $cond: [
@@ -182,7 +240,16 @@ export async function getManagerAnalytics(req, res, next) {
                           {
                             $and: [
                               { $eq: ["$status", "completed"] },
-                              { $ne: ["$paymentStatus", "paid"] },
+                              {
+                                $not: [
+                                  {
+                                    $in: [
+                                      "$paymentStatus",
+                                      ["paid", "refunded"],
+                                    ],
+                                  },
+                                ],
+                              },
                             ],
                           },
                           1,
@@ -196,7 +263,16 @@ export async function getManagerAnalytics(req, res, next) {
                           {
                             $and: [
                               { $eq: ["$status", "completed"] },
-                              { $ne: ["$paymentStatus", "paid"] },
+                              {
+                                $not: [
+                                  {
+                                    $in: [
+                                      "$paymentStatus",
+                                      ["paid", "refunded"],
+                                    ],
+                                  },
+                                ],
+                              },
                             ],
                           },
                           "$totalAmount",
@@ -247,19 +323,43 @@ export async function getManagerAnalytics(req, res, next) {
         .toArray(),
       payments
         .aggregate([
-          { $match: { managerId: req.user.id, status: "paid" } },
+          {
+            $match: {
+              managerId: req.user.id,
+              status: { $in: ["paid", "refunded"] },
+            },
+          },
           {
             $facet: {
               totals: [
                 {
                   $group: {
                     _id: null,
-                    totalRevenue: { $sum: "$amount" },
-                    paidTransactions: { $sum: 1 },
+                    totalRevenue: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "paid"] }, "$amount", 0],
+                      },
+                    },
+                    paidTransactions: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "paid"] }, 1, 0],
+                      },
+                    },
+                    refundedAmount: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "refunded"] }, "$amount", 0],
+                      },
+                    },
+                    refundedTransactions: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "refunded"] }, 1, 0],
+                      },
+                    },
                   },
                 },
               ],
               monthlyRevenue: [
+                { $match: { status: "paid" } },
                 {
                   $group: {
                     _id: {
@@ -297,12 +397,15 @@ export async function getManagerAnalytics(req, res, next) {
       totalPackages,
       totalBookings: bookingSummary.totalBookings || 0,
       pendingRequests: bookingSummary.pendingRequests || 0,
+      confirmedBookings: bookingSummary.confirmedBookings || 0,
       activeEvents: bookingSummary.activeEvents || 0,
       completedEvents: bookingSummary.completedEvents || 0,
       awaitingPaymentCount: bookingSummary.awaitingPaymentCount || 0,
       awaitingPaymentAmount: bookingSummary.awaitingPaymentAmount || 0,
       totalRevenue: paymentTotals.totalRevenue || 0,
       paidTransactions: paymentTotals.paidTransactions || 0,
+      refundedAmount: paymentTotals.refundedAmount || 0,
+      refundedTransactions: paymentTotals.refundedTransactions || 0,
     };
 
     res.status(200).json({
@@ -331,6 +434,7 @@ export async function getAdminAnalytics(req, res, next) {
 
     const [
       userRoleCounts,
+      totalPackages,
       activePackages,
       activeCategories,
       bookingAgg,
@@ -339,8 +443,13 @@ export async function getAdminAnalytics(req, res, next) {
       userCol
         .aggregate([{ $group: { _id: "$role", count: { $sum: 1 } } }])
         .toArray(),
-      packages.countDocuments({ isDeleted: { $ne: true }, isActive: true }),
-      categories.countDocuments({ isActive: true }),
+      packages.countDocuments({ isDeleted: { $ne: true } }),
+      packages.countDocuments({
+        isDeleted: { $ne: true },
+        isActive: true,
+        isAdminHidden: { $ne: true },
+      }),
+      categories.countDocuments({ isActive: { $ne: false } }),
       bookings
         .aggregate([
           {
@@ -350,6 +459,16 @@ export async function getAdminAnalytics(req, res, next) {
                   $group: {
                     _id: null,
                     totalBookings: { $sum: 1 },
+                    pendingBookings: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "pending"] }, 1, 0],
+                      },
+                    },
+                    confirmedBookings: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0],
+                      },
+                    },
                     completedBookings: {
                       $sum: {
                         $cond: [{ $eq: ["$status", "completed"] }, 1, 0],
@@ -361,7 +480,16 @@ export async function getAdminAnalytics(req, res, next) {
                           {
                             $and: [
                               { $eq: ["$status", "completed"] },
-                              { $ne: ["$paymentStatus", "paid"] },
+                              {
+                                $not: [
+                                  {
+                                    $in: [
+                                      "$paymentStatus",
+                                      ["paid", "refunded"],
+                                    ],
+                                  },
+                                ],
+                              },
                             ],
                           },
                           1,
@@ -375,7 +503,16 @@ export async function getAdminAnalytics(req, res, next) {
                           {
                             $and: [
                               { $eq: ["$status", "completed"] },
-                              { $ne: ["$paymentStatus", "paid"] },
+                              {
+                                $not: [
+                                  {
+                                    $in: [
+                                      "$paymentStatus",
+                                      ["paid", "refunded"],
+                                    ],
+                                  },
+                                ],
+                              },
                             ],
                           },
                           "$totalAmount",
@@ -441,19 +578,38 @@ export async function getAdminAnalytics(req, res, next) {
         .toArray(),
       payments
         .aggregate([
-          { $match: { status: "paid" } },
+          { $match: { status: { $in: ["paid", "refunded"] } } },
           {
             $facet: {
               totals: [
                 {
                   $group: {
                     _id: null,
-                    totalRevenue: { $sum: "$amount" },
-                    paidTransactions: { $sum: 1 },
+                    totalRevenue: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "paid"] }, "$amount", 0],
+                      },
+                    },
+                    paidTransactions: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "paid"] }, 1, 0],
+                      },
+                    },
+                    refundedAmount: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "refunded"] }, "$amount", 0],
+                      },
+                    },
+                    refundedTransactions: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "refunded"] }, 1, 0],
+                      },
+                    },
                   },
                 },
               ],
               monthlyRevenue: [
+                { $match: { status: "paid" } },
                 {
                   $group: {
                     _id: {
@@ -477,6 +633,7 @@ export async function getAdminAnalytics(req, res, next) {
                 },
               ],
               topManagers: [
+                { $match: { status: "paid" } },
                 {
                   $group: {
                     _id: "$managerId",
@@ -564,14 +721,19 @@ export async function getAdminAnalytics(req, res, next) {
     }
 
     const summary = {
+      totalPackages,
       activePackages,
       activeCategories,
       totalBookings: bookingSummary.totalBookings || 0,
+      pendingBookings: bookingSummary.pendingBookings || 0,
+      confirmedBookings: bookingSummary.confirmedBookings || 0,
       completedBookings: bookingSummary.completedBookings || 0,
       awaitingPaymentCount: bookingSummary.awaitingPaymentCount || 0,
       awaitingPaymentAmount: bookingSummary.awaitingPaymentAmount || 0,
       totalRevenue: paymentTotals.totalRevenue || 0,
       paidTransactions: paymentTotals.paidTransactions || 0,
+      refundedAmount: paymentTotals.refundedAmount || 0,
+      refundedTransactions: paymentTotals.refundedTransactions || 0,
     };
 
     res.status(200).json({

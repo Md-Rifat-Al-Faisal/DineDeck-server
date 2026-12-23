@@ -360,14 +360,24 @@ async function seedPackages() {
 
     let manager = await userCollection.findOne({ email: managerEmail });
     if (!manager) {
-      await getAuth().api.signUpEmail({
+      const created = await getAuth().api.signUpEmail({
         body: {
           name: DEMO_MANAGER.name,
           email: managerEmail,
           password: DEMO_MANAGER.password,
         },
       });
+      if (!created?.user) {
+        throw new Error(`Failed to create demo manager account: ${managerEmail}`);
+      }
       console.log(`Created demo manager account: ${managerEmail}`);
+    } else if (
+      manager.role !== "manager" &&
+      process.env.ALLOW_DEMO_PROMOTION !== "true"
+    ) {
+      throw new Error(
+        `Account ${managerEmail} already exists with role "${manager.role}". Refusing automatic promotion; set ALLOW_DEMO_PROMOTION=true if intentional.`
+      );
     } else {
       console.log(`Demo manager already exists: ${managerEmail}`);
     }
@@ -378,7 +388,6 @@ async function seedPackages() {
         $set: {
           role: "manager",
           isActive: true,
-          emailVerified: true,
           phone: DEMO_MANAGER.phone,
           address: DEMO_MANAGER.address,
           businessName: DEMO_MANAGER.businessName,
@@ -389,6 +398,10 @@ async function seedPackages() {
       },
       { returnDocument: "after" }
     );
+
+    if (!manager) {
+      throw new Error(`Failed to persist demo manager profile for ${managerEmail}`);
+    }
 
     const categories = await db
       .collection("categories")

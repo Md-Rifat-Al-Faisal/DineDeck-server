@@ -3,6 +3,7 @@ import { requireAuth } from "../middlewares/authMiddleware.js";
 import { requireRole } from "../middlewares/roleMiddleware.js";
 import {
   createReview,
+  listFeaturedReviews,
   listPackageReviews,
   listMyReviews,
   listManagerReviews,
@@ -11,6 +12,7 @@ import {
 
 const router = Router();
 
+router.get("/featured", listFeaturedReviews);
 router.get("/mine", requireAuth, requireRole("customer"), listMyReviews);
 router.get("/manager", requireAuth, requireRole("manager"), listManagerReviews);
 router.get("/package/:packageId", listPackageReviews);

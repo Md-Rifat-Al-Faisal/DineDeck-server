@@ -1,19 +1,60 @@
 import "dotenv/config";
 
+function stripTrailingSlash(url) {
+  return typeof url === "string" ? url.trim().replace(/\/+$/, "") : "";
+}
+
+const port = Number(process.env.PORT) || 5000;
+const clientUrl = stripTrailingSlash(
+  process.env.CLIENT_URL || "http://localhost:3000"
+);
+const serverUrl = stripTrailingSlash(
+  process.env.SERVER_URL || `http://localhost:${port}`
+);
+const betterAuthUrl = stripTrailingSlash(
+  process.env.BETTER_AUTH_URL || clientUrl || "http://localhost:3000"
+);
+
+const extraTrustedOrigins = (process.env.BETTER_AUTH_TRUSTED_ORIGINS || "")
+  .split(",")
+  .map((item) => stripTrailingSlash(item))
+  .filter(Boolean);
+
+const trustedOrigins = Array.from(
+  new Set(
+    [
+      clientUrl,
+      betterAuthUrl,
+      serverUrl,
+      "http://localhost:3000",
+      ...extraTrustedOrigins,
+    ].filter(Boolean)
+  )
+);
+
+const rawSameSite = (
+  process.env.BETTER_AUTH_COOKIE_SAMESITE || "lax"
+).toLowerCase();
+const cookieSameSite = ["lax", "strict", "none"].includes(rawSameSite)
+  ? rawSameSite
+  : "lax";
+
 export const env = {
-  port: Number(process.env.PORT) || 5000,
+  port,
   nodeEnv: process.env.NODE_ENV || "development",
-  clientUrl: process.env.CLIENT_URL || "http://localhost:3000",
+  clientUrl,
+  serverUrl,
+  betterAuthUrl,
+  trustedOrigins,
+  cookieSameSite,
   mongoUri: process.env.MONGODB_URI || "",
   dbName: process.env.DB_NAME || "dinedeck",
   betterAuthSecret: process.env.BETTER_AUTH_SECRET || "",
-  betterAuthUrl: process.env.BETTER_AUTH_URL || "http://localhost:5000",
   googleClientId: process.env.GOOGLE_CLIENT_ID || "",
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
   adminName: process.env.ADMIN_NAME || "DineDeck Admin",
   adminEmail: process.env.ADMIN_EMAIL || "admin@dinedeck.com",
   adminPassword: process.env.ADMIN_PASSWORD || "",
-  serverUrl: process.env.SERVER_URL || "http://localhost:5000",
   sslcommerzStoreId: process.env.SSLCOMMERZ_STORE_ID || "",
   sslcommerzStorePassword: process.env.SSLCOMMERZ_STORE_PASSWORD || "",
   sslcommerzIsLive: process.env.SSLCOMMERZ_IS_LIVE === "true",

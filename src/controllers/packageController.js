@@ -9,8 +9,22 @@ const ALLOWED_FOOD_CATEGORIES = [
   "Other",
 ];
 
+const MAX_PRICE_PER_PERSON = 1000000;
+const MAX_MIN_GUESTS = 50000;
+
 function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isValidHttpUrl(value, allowEmpty = false) {
+  if (!value) return allowEmpty;
+  if (typeof value !== "string" || value.length > 2048) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
 }
 
 function validateMenuItems(menuItems) {
@@ -18,6 +32,13 @@ function validateMenuItems(menuItems) {
     return {
       valid: false,
       message: "At least one menu item is required in the package",
+    };
+  }
+
+  if (menuItems.length > 40) {
+    return {
+      valid: false,
+      message: "A package cannot exceed 40 embedded menu items",
     };
   }
 
@@ -34,10 +55,10 @@ function validateMenuItems(menuItems) {
     }
 
     const name = typeof item.name === "string" ? item.name.trim() : "";
-    if (!name) {
+    if (!name || name.length > 120) {
       return {
         valid: false,
-        message: `Menu item #${i + 1} name is required`,
+        message: `Menu item #${i + 1} name is required (max 120 characters)`,
       };
     }
 
@@ -50,7 +71,20 @@ function validateMenuItems(menuItems) {
 
     const description =
       typeof item.description === "string" ? item.description.trim() : "";
+    if (description.length > 500) {
+      return {
+        valid: false,
+        message: `Menu item #${i + 1} description must not exceed 500 characters`,
+      };
+    }
+
     const image = typeof item.image === "string" ? item.image.trim() : "";
+    if (!isValidHttpUrl(image, true)) {
+      return {
+        valid: false,
+        message: `Menu item #${i + 1} image must be a valid http(s) URL`,
+      };
+    }
 
     normalizedItems.push({
       name,
@@ -63,7 +97,7 @@ function validateMenuItems(menuItems) {
   return { valid: true, items: normalizedItems };
 }
 
-function formatPackage(doc, categoryDoc, managerDoc) {
+function formatPackage(doc, categoryDoc, managerDoc, ratingSummary) {
   return {
     id: String(doc._id),
     managerId: String(doc.managerId),
@@ -92,7 +126,12 @@ function formatPackage(doc, categoryDoc, managerDoc) {
     additionalInfo: doc.additionalInfo || "",
     isFeatured: doc.isFeatured === true,
     isActive: doc.isActive !== false,
+    isAdminHidden: doc.isAdminHidden === true,
     isDeleted: doc.isDeleted === true,
+    ratingSummary: ratingSummary || {
+      averageRating: 0,
+      reviewCount: 0,
+    },
     createdAt: doc.createdAt || null,
     updatedAt: doc.updatedAt || null,
   };
@@ -104,6 +143,10 @@ async function enrichPackages(packagesList) {
   }
 
   const db = getDB();
+  const packageIdCandidates = packagesList.flatMap((p) => [
+    p._id,
+    String(p._id),
+  ]);
   const uniqueCategoryIds = [
     ...new Set(packagesList.map((p) => String(p.categoryId)).filter(Boolean)),
   ];
@@ -119,7 +162,7 @@ async function enrichPackages(packagesList) {
     .filter((id) => ObjectId.isValid(id))
     .map((id) => new ObjectId(id));
 
-  const [categories, managers] = await Promise.all([
+  const [categories, managers, ratingRows] = await Promise.all([
     categoryObjectIds.length
       ? db
           .collection("categories")
@@ -140,6 +183,19 @@ async function enrichPackages(packagesList) {
           })
           .toArray()
       : [],
+    db
+      .collection("reviews")
+      .aggregate([
+        { $match: { packageId: { $in: packageIdCandidates } } },
+        {
+          $group: {
+            _id: { $toString: "$packageId" },
+            averageRating: { $avg: "$rating" },
+            reviewCount: { $sum: 1 },
+          },
+        },
+      ])
+      .toArray(),
   ]);
 
   const categoryMap = {};
@@ -155,29 +211,86 @@ async function enrichPackages(packagesList) {
     }
   }
 
+  const ratingMap = {};
+  for (const row of ratingRows) {
+    ratingMap[String(row._id)] = {
+      averageRating:
+        typeof row.averageRating === "number"
+          ? Math.round(row.averageRating * 10) / 10
+          : 0,
+      reviewCount: row.reviewCount || 0,
+    };
+  }
+
   return packagesList.map((pkg) =>
     formatPackage(
       pkg,
       categoryMap[String(pkg.categoryId)] || null,
-      managerMap[String(pkg.managerId)] || null
+      managerMap[String(pkg.managerId)] || null,
+      ratingMap[String(pkg._id)] || { averageRating: 0, reviewCount: 0 }
     )
   );
 }
 
 function parsePositivePrice(value) {
-  if (typeof value === "boolean" || value === "" || value === null) {
+  if (
+    typeof value !== "number" &&
+    (typeof value !== "string" || !value.trim())
+  ) {
     return null;
   }
   const num = Number(value);
-  return Number.isFinite(num) && num > 0 ? num : null;
+  if (!Number.isFinite(num) || num <= 0 || num > MAX_PRICE_PER_PERSON) {
+    return null;
+  }
+  const roundedMinor = Math.round(num * 100);
+  if (Math.abs(roundedMinor - num * 100) > 1e-6) {
+    return null;
+  }
+  return roundedMinor / 100;
 }
 
 function parseMinGuests(value) {
-  if (typeof value === "boolean" || value === "" || value === null) {
+  if (
+    typeof value !== "number" &&
+    (typeof value !== "string" || !/^\d+$/.test(value.trim()))
+  ) {
     return null;
   }
   const num = Number(value);
-  return Number.isInteger(num) && num >= 1 ? num : null;
+  return Number.isSafeInteger(num) && num >= 1 && num <= MAX_MIN_GUESTS
+    ? num
+    : null;
+}
+
+async function resolvePublicEligibilitySets(db) {
+  const [activeCategories, activeManagers] = await Promise.all([
+    db
+      .collection("categories")
+      .find({ isActive: { $ne: false } }, { projection: { _id: 1, slug: 1 } })
+      .toArray(),
+    db
+      .collection("user")
+      .find(
+        { role: "manager", isActive: { $ne: false } },
+        { projection: { _id: 1, id: 1 } }
+      )
+      .toArray(),
+  ]);
+
+  const categoryCandidates = activeCategories.flatMap((c) => [
+    String(c._id),
+    c._id,
+  ]);
+  const managerCandidates = activeManagers.flatMap((m) =>
+    [String(m._id), m._id, m.id ? String(m.id) : null].filter(Boolean)
+  );
+
+  return {
+    activeCategories,
+    categoryCandidates,
+    managerCandidates,
+  };
 }
 
 export async function createPackage(req, res, next) {
@@ -186,19 +299,19 @@ export async function createPackage(req, res, next) {
     const body = req.body || {};
 
     const name = typeof body.name === "string" ? body.name.trim() : "";
-    if (!name) {
+    if (!name || name.length > 140) {
       return res.status(400).json({
         success: false,
-        message: "Package name is required",
+        message: "Package name is required (max 140 characters)",
       });
     }
 
     const description =
       typeof body.description === "string" ? body.description.trim() : "";
-    if (!description) {
+    if (!description || description.length > 3000) {
       return res.status(400).json({
         success: false,
-        message: "Package description is required",
+        message: "Package description is required (max 3000 characters)",
       });
     }
 
@@ -213,7 +326,7 @@ export async function createPackage(req, res, next) {
 
     const category = await db.collection("categories").findOne({
       _id: new ObjectId(categoryId),
-      isActive: true,
+      isActive: { $ne: false },
     });
     if (!category) {
       return res.status(400).json({
@@ -223,10 +336,10 @@ export async function createPackage(req, res, next) {
     }
 
     const image = typeof body.image === "string" ? body.image.trim() : "";
-    if (!image) {
+    if (!isValidHttpUrl(image, false)) {
       return res.status(400).json({
         success: false,
-        message: "Package image URL is required",
+        message: "Package image must be a valid http(s) URL",
       });
     }
 
@@ -234,7 +347,8 @@ export async function createPackage(req, res, next) {
     if (pricePerPerson === null) {
       return res.status(400).json({
         success: false,
-        message: "pricePerPerson must be a finite number greater than 0",
+        message:
+          "pricePerPerson must be a valid positive BDT amount (up to 2 decimal places)",
       });
     }
 
@@ -242,7 +356,7 @@ export async function createPackage(req, res, next) {
     if (minGuests === null) {
       return res.status(400).json({
         success: false,
-        message: "minGuests must be an integer of at least 1",
+        message: `minGuests must be a whole number between 1 and ${MAX_MIN_GUESTS}`,
       });
     }
 
@@ -255,7 +369,9 @@ export async function createPackage(req, res, next) {
     }
 
     const additionalInfo =
-      typeof body.additionalInfo === "string" ? body.additionalInfo.trim() : "";
+      typeof body.additionalInfo === "string"
+        ? body.additionalInfo.trim().slice(0, 1000)
+        : "";
     const isActive = typeof body.isActive === "boolean" ? body.isActive : true;
 
     const now = new Date();
@@ -271,6 +387,7 @@ export async function createPackage(req, res, next) {
       additionalInfo,
       isFeatured: false,
       isActive,
+      isAdminHidden: false,
       isDeleted: false,
       createdAt: now,
       updatedAt: now,
@@ -299,7 +416,7 @@ export async function listManagerPackages(req, res, next) {
         managerId: req.user.id,
         isDeleted: { $ne: true },
       })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .toArray();
 
     const data = await enrichPackages(packagesList);
@@ -344,8 +461,17 @@ export async function listAdminPackages(req, res, next) {
       };
     }
 
+    if (req.query.isAdminHidden === "true") {
+      filter.isAdminHidden = true;
+    } else if (req.query.isAdminHidden === "false") {
+      filter.isAdminHidden = { $ne: true };
+    }
+
     if (req.query.isActive === "true") {
       filter.isActive = true;
+      if (filter.isAdminHidden === undefined) {
+        filter.isAdminHidden = { $ne: true };
+      }
     } else if (req.query.isActive === "false") {
       filter.isActive = false;
     }
@@ -353,7 +479,7 @@ export async function listAdminPackages(req, res, next) {
     const packagesList = await getDB()
       .collection("packages")
       .find(filter)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .toArray();
 
     const data = await enrichPackages(packagesList);
@@ -406,10 +532,10 @@ export async function updatePackage(req, res, next) {
 
     if (body.name !== undefined) {
       const name = typeof body.name === "string" ? body.name.trim() : "";
-      if (!name) {
+      if (!name || name.length > 140) {
         return res.status(400).json({
           success: false,
-          message: "Package name cannot be empty",
+          message: "Package name must be 1–140 characters",
         });
       }
       updates.name = name;
@@ -418,10 +544,10 @@ export async function updatePackage(req, res, next) {
     if (body.description !== undefined) {
       const description =
         typeof body.description === "string" ? body.description.trim() : "";
-      if (!description) {
+      if (!description || description.length > 3000) {
         return res.status(400).json({
           success: false,
-          message: "Package description cannot be empty",
+          message: "Package description must be 1–3000 characters",
         });
       }
       updates.description = description;
@@ -429,10 +555,10 @@ export async function updatePackage(req, res, next) {
 
     if (body.image !== undefined) {
       const image = typeof body.image === "string" ? body.image.trim() : "";
-      if (!image) {
+      if (!isValidHttpUrl(image, false)) {
         return res.status(400).json({
           success: false,
-          message: "Package image URL cannot be empty",
+          message: "Package image must be a valid http(s) URL",
         });
       }
       updates.image = image;
@@ -445,7 +571,7 @@ export async function updatePackage(req, res, next) {
           message: "additionalInfo must be a string",
         });
       }
-      updates.additionalInfo = body.additionalInfo.trim();
+      updates.additionalInfo = body.additionalInfo.trim().slice(0, 1000);
     }
 
     if (body.pricePerPerson !== undefined) {
@@ -453,7 +579,8 @@ export async function updatePackage(req, res, next) {
       if (pricePerPerson === null) {
         return res.status(400).json({
           success: false,
-          message: "pricePerPerson must be a finite number greater than 0",
+          message:
+            "pricePerPerson must be a valid positive BDT amount (up to 2 decimal places)",
         });
       }
       updates.pricePerPerson = pricePerPerson;
@@ -464,7 +591,7 @@ export async function updatePackage(req, res, next) {
       if (minGuests === null) {
         return res.status(400).json({
           success: false,
-          message: "minGuests must be an integer of at least 1",
+          message: `minGuests must be a whole number between 1 and ${MAX_MIN_GUESTS}`,
         });
       }
       updates.minGuests = minGuests;
@@ -502,7 +629,7 @@ export async function updatePackage(req, res, next) {
       }
       const category = await db.collection("categories").findOne({
         _id: new ObjectId(categoryId),
-        isActive: true,
+        isActive: { $ne: false },
       });
       if (!category) {
         return res.status(400).json({
@@ -513,14 +640,26 @@ export async function updatePackage(req, res, next) {
       updates.categoryId = String(category._id);
     }
 
-    if (req.user.role === "admin" && body.isFeatured !== undefined) {
-      if (typeof body.isFeatured !== "boolean") {
-        return res.status(400).json({
-          success: false,
-          message: "isFeatured must be a boolean value",
-        });
+    if (req.user.role === "admin") {
+      if (body.isFeatured !== undefined) {
+        if (typeof body.isFeatured !== "boolean") {
+          return res.status(400).json({
+            success: false,
+            message: "isFeatured must be a boolean value",
+          });
+        }
+        updates.isFeatured = body.isFeatured;
       }
-      updates.isFeatured = body.isFeatured;
+
+      if (body.isAdminHidden !== undefined) {
+        if (typeof body.isAdminHidden !== "boolean") {
+          return res.status(400).json({
+            success: false,
+            message: "isAdminHidden must be a boolean value",
+          });
+        }
+        updates.isAdminHidden = body.isAdminHidden;
+      }
     }
 
     if (Object.keys(updates).length === 0) {
@@ -530,8 +669,11 @@ export async function updatePackage(req, res, next) {
       });
     }
 
+    const ownerConstraint =
+      req.user.role === "manager" ? { managerId: req.user.id } : {};
+
     const updated = await packagesCollection.findOneAndUpdate(
-      { _id: existing._id },
+      { _id: existing._id, isDeleted: { $ne: true }, ...ownerConstraint },
       {
         $set: {
           ...updates,
@@ -540,6 +682,13 @@ export async function updatePackage(req, res, next) {
       },
       { returnDocument: "after" }
     );
+
+    if (!updated) {
+      return res.status(404).json({
+        success: false,
+        message: "Catering package not found",
+      });
+    }
 
     const [enriched] = await enrichPackages([updated]);
 
@@ -586,58 +735,125 @@ export async function deletePackage(req, res, next) {
       });
     }
 
-    const bookingCount = await db.collection("bookings").countDocuments({
-      packageId: { $in: [existing._id, String(existing._id)] },
-    });
+    const ownerConstraint =
+      req.user.role === "manager" ? { managerId: req.user.id } : {};
 
-    if (bookingCount > 0) {
-      await packagesCollection.updateOne(
-        { _id: existing._id },
-        {
-          $set: {
-            isDeleted: true,
-            isActive: false,
-            updatedAt: new Date(),
-          },
-        }
-      );
+    const archived = await packagesCollection.updateOne(
+      { _id: existing._id, isDeleted: { $ne: true }, ...ownerConstraint },
+      {
+        $set: {
+          isDeleted: true,
+          isActive: false,
+          updatedAt: new Date(),
+        },
+      }
+    );
 
-      return res.status(200).json({
-        success: true,
-        softDeleted: true,
-        message: "Package archived to preserve existing booking history",
+    if (!archived.matchedCount) {
+      return res.status(404).json({
+        success: false,
+        message: "Catering package not found",
       });
     }
 
-    await packagesCollection.deleteOne({ _id: existing._id });
-
     res.status(200).json({
       success: true,
-      softDeleted: false,
-      message: "Package deleted successfully",
+      softDeleted: true,
+      message: "Package archived successfully while preserving booking history",
     });
   } catch (error) {
     next(error);
   }
 }
 
+function parseStrictNonNegativeAmount(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
+
 export async function listPublicPackages(req, res, next) {
   try {
     const db = getDB();
+
+    const rawPage = req.query.page;
+    let page = 1;
+    if (rawPage !== undefined && rawPage !== "") {
+      if (typeof rawPage !== "string" || !/^\d+$/.test(rawPage.trim())) {
+        return res.status(400).json({
+          success: false,
+          message: "page must be a positive integer",
+        });
+      }
+      page = Math.max(1, Number.parseInt(rawPage.trim(), 10));
+    }
+
+    const rawLimit = req.query.limit;
+    let limit = 9;
+    if (rawLimit !== undefined && rawLimit !== "") {
+      if (typeof rawLimit !== "string" || !/^\d+$/.test(rawLimit.trim())) {
+        return res.status(400).json({
+          success: false,
+          message: "limit must be a positive integer",
+        });
+      }
+      limit = Math.min(50, Math.max(1, Number.parseInt(rawLimit.trim(), 10)));
+    }
+    const skip = (page - 1) * limit;
+
+    const minPrice =
+      req.query.minPrice !== undefined
+        ? parseStrictNonNegativeAmount(String(req.query.minPrice))
+        : undefined;
+    const maxPrice =
+      req.query.maxPrice !== undefined
+        ? parseStrictNonNegativeAmount(String(req.query.maxPrice))
+        : undefined;
+
+    if (minPrice === null || maxPrice === null) {
+      return res.status(400).json({
+        success: false,
+        message: "minPrice and maxPrice must be non-negative numbers",
+      });
+    }
+
+    if (
+      minPrice !== undefined &&
+      maxPrice !== undefined &&
+      minPrice > maxPrice
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "minPrice cannot be greater than maxPrice",
+      });
+    }
+
+    const { activeCategories, categoryCandidates, managerCandidates } =
+      await resolvePublicEligibilitySets(db);
+
+    if (!categoryCandidates.length || !managerCandidates.length) {
+      return res.status(200).json({
+        success: true,
+        data: [],
+        pagination: {
+          total: 0,
+          page,
+          limit,
+          totalPages: 0,
+        },
+      });
+    }
+
     const filter = {
       isActive: true,
+      isAdminHidden: { $ne: true },
       isDeleted: { $ne: true },
+      categoryId: { $in: categoryCandidates },
+      managerId: { $in: managerCandidates },
     };
-
-    const parsedPage = Number.parseInt(req.query.page, 10);
-    const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : 1;
-
-    const parsedLimit = Number.parseInt(req.query.limit, 10);
-    const limit =
-      Number.isFinite(parsedLimit) && parsedLimit >= 1
-        ? Math.min(parsedLimit, 50)
-        : 9;
-    const skip = (page - 1) * limit;
 
     const search =
       typeof req.query.search === "string" ? req.query.search.trim() : "";
@@ -648,46 +864,36 @@ export async function listPublicPackages(req, res, next) {
     const categoryParam =
       typeof req.query.category === "string" ? req.query.category.trim() : "";
     if (categoryParam) {
-      if (ObjectId.isValid(categoryParam)) {
-        filter.categoryId = {
-          $in: [categoryParam, new ObjectId(categoryParam)],
-        };
-      } else {
-        const matchedCategory = await db
-          .collection("categories")
-          .findOne({ slug: categoryParam.toLowerCase(), isActive: true });
+      const matchedCategory = activeCategories.find(
+        (cat) =>
+          String(cat._id) === categoryParam ||
+          String(cat.slug || "").toLowerCase() === categoryParam.toLowerCase()
+      );
 
-        if (!matchedCategory) {
-          return res.status(200).json({
-            success: true,
-            data: [],
-            pagination: {
-              total: 0,
-              page,
-              limit,
-              totalPages: 0,
-            },
-          });
-        }
-
-        filter.categoryId = {
-          $in: [String(matchedCategory._id), matchedCategory._id],
-        };
+      if (!matchedCategory) {
+        return res.status(200).json({
+          success: true,
+          data: [],
+          pagination: {
+            total: 0,
+            page,
+            limit,
+            totalPages: 0,
+          },
+        });
       }
+
+      filter.categoryId = {
+        $in: [String(matchedCategory._id), matchedCategory._id],
+      };
     }
 
     const priceFilter = {};
-    if (req.query.minPrice !== undefined && req.query.minPrice !== "") {
-      const minPrice = Number(req.query.minPrice);
-      if (Number.isFinite(minPrice) && minPrice >= 0) {
-        priceFilter.$gte = minPrice;
-      }
+    if (minPrice !== undefined) {
+      priceFilter.$gte = minPrice;
     }
-    if (req.query.maxPrice !== undefined && req.query.maxPrice !== "") {
-      const maxPrice = Number(req.query.maxPrice);
-      if (Number.isFinite(maxPrice) && maxPrice >= 0) {
-        priceFilter.$lte = maxPrice;
-      }
+    if (maxPrice !== undefined) {
+      priceFilter.$lte = maxPrice;
     }
     if (Object.keys(priceFilter).length > 0) {
       filter.pricePerPerson = priceFilter;
@@ -697,11 +903,11 @@ export async function listPublicPackages(req, res, next) {
       filter.isFeatured = true;
     }
 
-    let sortStage = { createdAt: -1 };
+    let sortStage = { createdAt: -1, _id: -1 };
     if (req.query.sort === "price_asc") {
-      sortStage = { pricePerPerson: 1, createdAt: -1 };
+      sortStage = { pricePerPerson: 1, createdAt: -1, _id: -1 };
     } else if (req.query.sort === "price_desc") {
-      sortStage = { pricePerPerson: -1, createdAt: -1 };
+      sortStage = { pricePerPerson: -1, createdAt: -1, _id: -1 };
     }
 
     const packagesCollection = db.collection("packages");
@@ -746,6 +952,7 @@ export async function getPublicPackageById(req, res, next) {
     const pkg = await db.collection("packages").findOne({
       _id: new ObjectId(id),
       isActive: true,
+      isAdminHidden: { $ne: true },
       isDeleted: { $ne: true },
     });
 
@@ -765,11 +972,16 @@ export async function getPublicPackageById(req, res, next) {
 
     const [categoryDoc, managerDoc, reviewAgg] = await Promise.all([
       ObjectId.isValid(categoryIdStr)
-        ? db
-            .collection("categories")
-            .findOne({ _id: new ObjectId(categoryIdStr) })
+        ? db.collection("categories").findOne({
+            _id: new ObjectId(categoryIdStr),
+            isActive: { $ne: false },
+          })
         : null,
-      db.collection("user").findOne(managerQuery),
+      db.collection("user").findOne({
+        ...managerQuery,
+        role: "manager",
+        isActive: { $ne: false },
+      }),
       db
         .collection("reviews")
         .aggregate([
@@ -785,19 +997,13 @@ export async function getPublicPackageById(req, res, next) {
         .toArray(),
     ]);
 
-    const baseFormatted = formatPackage(pkg, categoryDoc, managerDoc);
-    const fullManagerInfo = managerDoc
-      ? {
-          id: String(managerDoc._id),
-          name: managerDoc.name || "",
-          email: managerDoc.email || "",
-          phone: managerDoc.phone || "",
-          address: managerDoc.address || "",
-          businessName: managerDoc.businessName || "",
-          businessDescription: managerDoc.businessDescription || "",
-          businessImage: managerDoc.businessImage || "",
-        }
-      : null;
+    // Enforce consistent provider & category public eligibility
+    if (!categoryDoc || !managerDoc) {
+      return res.status(404).json({
+        success: false,
+        message: "Catering package is currently unavailable",
+      });
+    }
 
     const reviewRow = reviewAgg[0];
     const ratingSummary = {
@@ -808,11 +1014,33 @@ export async function getPublicPackageById(req, res, next) {
       reviewCount: reviewRow ? reviewRow.reviewCount : 0,
     };
 
+    const baseFormatted = formatPackage(
+      pkg,
+      categoryDoc,
+      managerDoc,
+      ratingSummary
+    );
+
+    // Expose only public business-facing caterer fields (omit personal email)
+    const publicBusinessProfile = {
+      id: String(managerDoc._id),
+      name: managerDoc.name || "",
+      businessName: managerDoc.businessName || "",
+      businessDescription: managerDoc.businessDescription || "",
+      businessImage: managerDoc.businessImage || "",
+      ...(managerDoc.businessName
+        ? {
+            phone: managerDoc.phone || "",
+            address: managerDoc.address || "",
+          }
+        : {}),
+    };
+
     res.status(200).json({
       success: true,
       data: {
         ...baseFormatted,
-        manager: fullManagerInfo,
+        manager: publicBusinessProfile,
         ratingSummary,
       },
     });

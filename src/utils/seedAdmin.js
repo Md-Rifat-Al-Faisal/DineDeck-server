@@ -20,29 +20,42 @@ async function seedAdmin() {
     const existingUser = await userCollection.findOne({ email: adminEmail });
 
     if (!existingUser) {
-      await getAuth().api.signUpEmail({
+      const created = await getAuth().api.signUpEmail({
         body: {
           name: env.adminName,
           email: adminEmail,
           password: env.adminPassword,
         },
       });
+      if (!created?.user) {
+        throw new Error(`Failed to create admin user for ${adminEmail}`);
+      }
       console.log(`Created admin account for ${adminEmail}`);
+    } else if (
+      existingUser.role !== "admin" &&
+      process.env.ALLOW_ADMIN_PROMOTION !== "true"
+    ) {
+      throw new Error(
+        `Account ${adminEmail} already exists with role "${existingUser.role}". Refusing automatic promotion; set ALLOW_ADMIN_PROMOTION=true if intentional.`
+      );
     } else {
-      console.log(`Account for ${adminEmail} already exists. Ensuring admin role...`);
+      console.log(`Admin account ${adminEmail} already exists. Ensuring active status...`);
     }
 
-    await userCollection.updateOne(
+    const result = await userCollection.updateOne(
       { email: adminEmail },
       {
         $set: {
           role: "admin",
           isActive: true,
-          emailVerified: true,
           updatedAt: new Date(),
         },
       }
     );
+
+    if (!result.matchedCount) {
+      throw new Error(`Admin record for ${adminEmail} could not be updated.`);
+    }
 
     console.log(`Admin seed complete: ${adminEmail} is active with role "admin".`);
   } catch (error) {

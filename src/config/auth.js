@@ -26,12 +26,23 @@ export function initAuth() {
       : {};
 
   authInstance = betterAuth({
+    appName: "DineDeck",
     secret: env.betterAuthSecret,
     baseURL: env.betterAuthUrl,
-    trustedOrigins: [env.clientUrl],
+    trustedOrigins: env.trustedOrigins,
+    advanced: {
+      defaultCookieAttributes: {
+        sameSite: env.cookieSameSite,
+        secure:
+          env.nodeEnv === "production" || env.cookieSameSite === "none",
+        httpOnly: true,
+      },
+    },
     database: mongodbAdapter(getDB(), { client: getClient() }),
     emailAndPassword: {
       enabled: true,
+      minPasswordLength: 8,
+      maxPasswordLength: 128,
     },
     socialProviders,
     user: {
@@ -78,7 +89,14 @@ export function initAuth() {
         },
       },
     },
-    plugins: [jwt()],
+    plugins: [
+      jwt({
+        jwt: {
+          issuer: env.betterAuthUrl,
+          audience: env.betterAuthUrl,
+        },
+      }),
+    ],
   });
 
   return authInstance;

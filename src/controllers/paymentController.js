@@ -4,6 +4,10 @@ import SSLCommerzPayment from "sslcommerz-lts";
 import { env } from "../config/env.js";
 import { getDB, getClient } from "../config/db.js";
 import { enrichBookings } from "./bookingController.js";
+import { createNotification } from "./notificationController.js";
+
+const CHECKOUT_TTL_MS = 20 * 60 * 1000;
+const STALE_INIT_GRACE_MS = 60 * 1000;
 
 function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -13,6 +17,71 @@ function buildUserLookupQuery(userId) {
   return ObjectId.isValid(userId)
     ? { $or: [{ _id: new ObjectId(userId) }, { id: userId }] }
     : { $or: [{ _id: userId }, { id: userId }] };
+}
+
+export function toMinorUnits(amount) {
+  const num = Number(amount);
+  if (!Number.isFinite(num)) {
+    return null;
+  }
+  return Math.round(num * 100);
+}
+
+export function isVerifiedGatewayPayload(validated, payment, expectedTranId) {
+  if (!validated || !payment || !expectedTranId) {
+    return false;
+  }
+
+  const gatewayStatus = String(validated.status || "").toUpperCase();
+  if (gatewayStatus !== "VALID" && gatewayStatus !== "VALIDATED") {
+    return false;
+  }
+
+  if (String(validated.tran_id || "").trim() !== expectedTranId) {
+    return false;
+  }
+
+  const expectedCurrency = String(payment.currency || "BDT").toUpperCase();
+  const validatedCurrency = String(validated.currency || "").toUpperCase();
+  const validatedCurrencyType = String(
+    validated.currency_type || ""
+  ).toUpperCase();
+
+  const expectedMinor =
+    typeof payment.amountMinor === "number"
+      ? payment.amountMinor
+      : toMinorUnits(payment.amount);
+
+  if (!expectedMinor || expectedMinor <= 0) {
+    return false;
+  }
+
+  let actualMinor = null;
+  if (validatedCurrency === expectedCurrency) {
+    actualMinor = toMinorUnits(validated.amount);
+  } else if (
+    validatedCurrencyType === expectedCurrency &&
+    validated.currency_amount !== undefined
+  ) {
+    actualMinor = toMinorUnits(validated.currency_amount);
+  } else {
+    return false;
+  }
+
+  if (actualMinor !== expectedMinor) {
+    return false;
+  }
+
+  if (
+    validated.risk_level !== undefined &&
+    validated.risk_level !== null &&
+    String(validated.risk_level) !== "" &&
+    String(validated.risk_level) !== "0"
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 export function getSslCommerz() {
@@ -36,7 +105,7 @@ export function generateTransactionId() {
     "DD-" +
     Date.now() +
     "-" +
-    crypto.randomBytes(4).toString("hex").toUpperCase()
+    crypto.randomBytes(6).toString("hex").toUpperCase()
   );
 }
 
@@ -51,7 +120,6 @@ export function formatPayment(doc, extras = {}) {
     currency: doc.currency || "BDT",
     paymentMethod: doc.paymentMethod || "sslcommerz",
     status: doc.status || "pending",
-    valId: doc.valId || "",
     bankTranId: doc.bankTranId || "",
     cardType: doc.cardType || "",
     paidAt: doc.paidAt || null,
@@ -174,7 +242,12 @@ async function enrichPayments(list) {
 
 function computePaymentSummary(allPayments, awaitingBookings) {
   const paidPayments = allPayments.filter((p) => p.status === "paid");
+  const refundedPayments = allPayments.filter((p) => p.status === "refunded");
   const totalRevenueReceived = paidPayments.reduce(
+    (sum, p) => sum + (Number(p.amount) || 0),
+    0
+  );
+  const refundedAmount = refundedPayments.reduce(
     (sum, p) => sum + (Number(p.amount) || 0),
     0
   );
@@ -185,8 +258,10 @@ function computePaymentSummary(allPayments, awaitingBookings) {
 
   return {
     totalRevenueReceived,
+    refundedAmount,
     pendingAmount,
     successfulTransactions: paidPayments.length,
+    refundedTransactions: refundedPayments.length,
     awaitingPaymentCount: awaitingBookings.length,
   };
 }
@@ -222,10 +297,68 @@ export async function markPaymentPaidAtomic({
         return;
       }
 
+      if (payment.status === "refunded") {
+        const error = new Error(
+          "Refunded payment transactions cannot be marked paid"
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
+      if (!ObjectId.isValid(String(payment.bookingId))) {
+        const error = new Error("Invalid booking reference on payment");
+        error.statusCode = 400;
+        throw error;
+      }
+
+      const bookingObjectId = new ObjectId(String(payment.bookingId));
+      const booking = await bookingsCollection.findOne(
+        { _id: bookingObjectId },
+        { session }
+      );
+
+      if (!booking) {
+        const error = new Error("Associated booking record no longer exists");
+        error.statusCode = 409;
+        throw error;
+      }
+
+      if (booking.status !== "completed") {
+        const error = new Error(
+          `Booking status is "${booking.status}" and cannot be settled`
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
+      if (String(booking.customerId) !== String(payment.customerId)) {
+        const error = new Error(
+          "Booking customer ownership mismatch during payment verification"
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
+      if (toMinorUnits(booking.totalAmount) !== toMinorUnits(payment.amount)) {
+        const error = new Error(
+          "Booking authoritative total does not match payment transaction amount"
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
+      if (booking.paymentStatus === "refunded") {
+        const error = new Error(
+          "Booking payment has been refunded and cannot be re-settled"
+        );
+        error.statusCode = 409;
+        throw error;
+      }
+
       const duplicatePaid = await paymentsCollection.findOne(
         {
           bookingId: String(payment.bookingId),
-          status: "paid",
+          status: { $in: ["paid", "refunded"] },
           _id: { $ne: payment._id },
         },
         { session }
@@ -233,7 +366,7 @@ export async function markPaymentPaidAtomic({
 
       if (duplicatePaid) {
         const error = new Error(
-          "A successful payment already exists for this booking"
+          "A settled payment already exists for this booking"
         );
         error.statusCode = 409;
         throw error;
@@ -242,7 +375,10 @@ export async function markPaymentPaidAtomic({
       const now = new Date();
 
       updatedPayment = await paymentsCollection.findOneAndUpdate(
-        { _id: payment._id },
+        {
+          _id: payment._id,
+          status: { $nin: ["paid", "refunded"] },
+        },
         {
           $set: {
             status: "paid",
@@ -256,11 +392,23 @@ export async function markPaymentPaidAtomic({
         { session, returnDocument: "after" }
       );
 
-      await bookingsCollection.updateOne(
-        { _id: new ObjectId(String(payment.bookingId)) },
+      if (!updatedPayment) {
+        const error = new Error("Unable to transition payment state");
+        error.statusCode = 409;
+        throw error;
+      }
+
+      const bookingUpdate = await bookingsCollection.updateOne(
+        {
+          _id: bookingObjectId,
+          status: "completed",
+          paymentStatus: { $nin: ["paid", "refunded"] },
+        },
         {
           $set: {
             paymentStatus: "paid",
+            activeCheckoutTranId: null,
+            activeCheckoutExpiresAt: null,
             updatedAt: now,
           },
           $push: {
@@ -274,12 +422,96 @@ export async function markPaymentPaidAtomic({
         },
         { session }
       );
+
+      if (bookingUpdate.matchedCount !== 1) {
+        const error = new Error(
+          "Booking settlement state changed concurrently; transaction rolled back"
+        );
+        error.statusCode = 409;
+        throw error;
+      }
     });
+
+    if (updatedPayment?.status === "paid") {
+      const paidTs = updatedPayment.paidAt || new Date();
+      const tranRef = updatedPayment.transactionId || transactionId;
+      const bId = String(updatedPayment.bookingId || "");
+      const amtText = Number(updatedPayment.amount || 0).toLocaleString();
+
+      await Promise.all([
+        createNotification({
+          recipientId: String(updatedPayment.customerId),
+          bookingId: bId,
+          eventKey: `payment_paid:${tranRef}`,
+          type: "payment_verified",
+          title: "SSLCommerz Payment Verified",
+          message: `Your payment of ৳${amtText} BDT (Ref: ${tranRef}) has been verified. You can now submit a verified review.`,
+          link: bId
+            ? `/dashboard/customer/bookings/${bId}`
+            : "/dashboard/customer/payments",
+          createdAt: paidTs,
+        }).catch(() => {}),
+        createNotification({
+          recipientId: String(updatedPayment.managerId),
+          bookingId: bId,
+          eventKey: `manager_payment_paid:${tranRef}`,
+          type: "manager_payment_received",
+          title: "Customer Payment Settled",
+          message: `Verified settlement of ৳${amtText} BDT received (Ref: ${tranRef}).`,
+          link: "/dashboard/manager/payments",
+          createdAt: paidTs,
+        }).catch(() => {}),
+      ]);
+    }
 
     return updatedPayment;
   } finally {
     await session.endSession();
   }
+}
+
+async function reconcilePendingAttemptWithGateway(sslcz, pendingPayment) {
+  if (!sslcz || !pendingPayment?.transactionId) {
+    return { settled: false };
+  }
+
+  try {
+    if (typeof sslcz.transactionQueryByTransactionId !== "function") {
+      return { settled: false };
+    }
+
+    const queryResult = await sslcz.transactionQueryByTransactionId({
+      tran_id: pendingPayment.transactionId,
+    });
+
+    const elements = Array.isArray(queryResult?.element)
+      ? queryResult.element
+      : queryResult && typeof queryResult === "object"
+        ? [queryResult]
+        : [];
+
+    for (const candidate of elements) {
+      if (
+        isVerifiedGatewayPayload(
+          candidate,
+          pendingPayment,
+          pendingPayment.transactionId
+        )
+      ) {
+        await markPaymentPaidAtomic({
+          transactionId: pendingPayment.transactionId,
+          valId: candidate.val_id || "",
+          bankTranId: candidate.bank_tran_id || "",
+          cardType: candidate.card_type || "",
+        });
+        return { settled: true };
+      }
+    }
+  } catch {
+    // Gateway query errors do not mark a payment paid; caller proceeds conservatively
+  }
+
+  return { settled: false };
 }
 
 export async function initiatePayment(req, res, next) {
@@ -295,9 +527,12 @@ export async function initiatePayment(req, res, next) {
       });
     }
 
-    const booking = await db
-      .collection("bookings")
-      .findOne({ _id: new ObjectId(bookingId) });
+    const bookingsCollection = db.collection("bookings");
+    const paymentsCollection = db.collection("payments");
+
+    const booking = await bookingsCollection.findOne({
+      _id: new ObjectId(bookingId),
+    });
 
     if (!booking) {
       return res.status(404).json({
@@ -306,7 +541,6 @@ export async function initiatePayment(req, res, next) {
       });
     }
 
-    // Pay-After-Completion Guard 1: Customer ownership
     if (String(booking.customerId) !== req.user.id) {
       return res.status(403).json({
         success: false,
@@ -314,7 +548,6 @@ export async function initiatePayment(req, res, next) {
       });
     }
 
-    // Pay-After-Completion Guard 2: Service must be completed
     if (booking.status !== "completed") {
       return res.status(400).json({
         success: false,
@@ -323,7 +556,14 @@ export async function initiatePayment(req, res, next) {
       });
     }
 
-    // Pay-After-Completion Guard 3: Booking paymentStatus must not already be paid
+    const amountMinor = toMinorUnits(booking.totalAmount);
+    if (!amountMinor || amountMinor <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Booking total amount is invalid for payment",
+      });
+    }
+
     if (booking.paymentStatus === "paid") {
       return res.status(409).json({
         success: false,
@@ -331,51 +571,200 @@ export async function initiatePayment(req, res, next) {
       });
     }
 
-    // Pay-After-Completion Guard 4: No existing paid payment document
-    const existingPaidPayment = await db.collection("payments").findOne({
-      bookingId: String(booking._id),
-      status: "paid",
-    });
-
-    if (existingPaidPayment) {
+    if (booking.paymentStatus === "refunded") {
       return res.status(409).json({
         success: false,
-        message: "A successful payment already exists for this booking",
+        message: "This booking payment has been refunded and is closed",
+      });
+    }
+
+    const existingSettled = await paymentsCollection.findOne({
+      bookingId: String(booking._id),
+      status: { $in: ["paid", "refunded"] },
+    });
+
+    if (existingSettled) {
+      return res.status(409).json({
+        success: false,
+        message:
+          existingSettled.status === "refunded"
+            ? "This booking has a refunded transaction and cannot be charged again"
+            : "A successful payment already exists for this booking",
       });
     }
 
     const sslcz = getSslCommerz();
+    const now = new Date();
+
+    // Check any existing pending checkout session for this booking
+    const existingPendingList = await paymentsCollection
+      .find({
+        bookingId: String(booking._id),
+        status: "pending",
+      })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    for (const pendingAttempt of existingPendingList) {
+      const expiresAt = pendingAttempt.expiresAt
+        ? new Date(pendingAttempt.expiresAt)
+        : new Date(
+            new Date(pendingAttempt.createdAt || now).getTime() +
+              CHECKOUT_TTL_MS
+          );
+      const isLiveWithUrl =
+        Boolean(pendingAttempt.gatewayUrl) && expiresAt.getTime() > now.getTime();
+      const isInitializing =
+        !pendingAttempt.gatewayUrl &&
+        now.getTime() - new Date(pendingAttempt.createdAt || 0).getTime() <
+          STALE_INIT_GRACE_MS;
+
+      if (isLiveWithUrl) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            gatewayUrl: pendingAttempt.gatewayUrl,
+            transactionId: pendingAttempt.transactionId,
+            amount: pendingAttempt.amount,
+            reused: true,
+          },
+        });
+      }
+
+      if (isInitializing) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "A checkout session is currently being created for this booking. Please wait a few seconds.",
+        });
+      }
+
+      // Expired or abandoned pending session: reconcile with gateway before releasing
+      const reconciliation = await reconcilePendingAttemptWithGateway(
+        sslcz,
+        pendingAttempt
+      );
+      if (reconciliation.settled) {
+        return res.status(409).json({
+          success: false,
+          message: "This booking has already been paid and verified",
+        });
+      }
+
+      await paymentsCollection.updateOne(
+        { _id: pendingAttempt._id, status: "pending" },
+        {
+          $set: {
+            status: "failed",
+            failureReason: "Checkout session expired",
+            updatedAt: now,
+          },
+        }
+      );
+
+      await bookingsCollection.updateOne(
+        {
+          _id: booking._id,
+          activeCheckoutTranId: pendingAttempt.transactionId,
+        },
+        {
+          $set: {
+            activeCheckoutTranId: null,
+            activeCheckoutExpiresAt: null,
+            updatedAt: now,
+          },
+        }
+      );
+    }
+
+    const transactionId = generateTransactionId();
+    const expiresAt = new Date(now.getTime() + CHECKOUT_TTL_MS);
+
+    // Atomically claim the single active checkout slot on the booking
+    const claimedBooking = await bookingsCollection.findOneAndUpdate(
+      {
+        _id: booking._id,
+        customerId: req.user.id,
+        status: "completed",
+        paymentStatus: { $nin: ["paid", "refunded"] },
+        $or: [
+          { activeCheckoutTranId: { $exists: false } },
+          { activeCheckoutTranId: null },
+          { activeCheckoutTranId: "" },
+          { activeCheckoutExpiresAt: { $lte: now } },
+        ],
+      },
+      {
+        $set: {
+          paymentStatus: "pending",
+          activeCheckoutTranId: transactionId,
+          activeCheckoutExpiresAt: expiresAt,
+          updatedAt: now,
+        },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (!claimedBooking) {
+      const concurrentPending = await paymentsCollection.findOne(
+        {
+          bookingId: String(booking._id),
+          status: "pending",
+          gatewayUrl: { $type: "string", $ne: "" },
+        },
+        { sort: { createdAt: -1 } }
+      );
+
+      if (concurrentPending?.gatewayUrl) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            gatewayUrl: concurrentPending.gatewayUrl,
+            transactionId: concurrentPending.transactionId,
+            amount: concurrentPending.amount,
+            reused: true,
+          },
+        });
+      }
+
+      return res.status(409).json({
+        success: false,
+        message:
+          "Another checkout attempt is already in progress for this booking. Please wait a moment and try again.",
+      });
+    }
 
     const customerDoc = await db
       .collection("user")
       .findOne(buildUserLookupQuery(req.user.id));
 
-    const transactionId = generateTransactionId();
-    const now = new Date();
+    const authoritativeAmount = Number((amountMinor / 100).toFixed(2));
 
-    // Charge ONLY authoritative booking.totalAmount from MongoDB
     const newPayment = {
       bookingId: String(booking._id),
       customerId: req.user.id,
       managerId: String(booking.managerId),
       transactionId,
-      amount: booking.totalAmount,
+      amount: authoritativeAmount,
+      amountMinor,
       currency: "BDT",
       paymentMethod: "sslcommerz",
       status: "pending",
+      gatewayUrl: "",
       sessionKey: "",
       valId: "",
       bankTranId: "",
       cardType: "",
+      expiresAt,
       paidAt: null,
       createdAt: now,
       updatedAt: now,
     };
 
-    const insertResult = await db.collection("payments").insertOne(newPayment);
+    const insertResult = await paymentsCollection.insertOne(newPayment);
 
     const sslPayload = {
-      total_amount: booking.totalAmount,
+      total_amount: authoritativeAmount,
       currency: "BDT",
       tran_id: transactionId,
       success_url: `${env.serverUrl}/api/payments/sslcommerz/success`,
@@ -388,7 +777,8 @@ export async function initiatePayment(req, res, next) {
       product_category: booking.categoryNameSnapshot || "Catering",
       product_profile: "general",
       cus_name: customerDoc?.name || req.user.name || "DineDeck Customer",
-      cus_email: customerDoc?.email || req.user.email || "customer@dinedeck.com",
+      cus_email:
+        customerDoc?.email || req.user.email || "customer@dinedeck.com",
       cus_add1: customerDoc?.address || booking.location || "Dhaka",
       cus_city: "Dhaka",
       cus_state: "Dhaka",
@@ -397,14 +787,42 @@ export async function initiatePayment(req, res, next) {
       cus_phone: customerDoc?.phone || "01700000000",
     };
 
+    const releaseFailedInit = async (reason) => {
+      const failTime = new Date();
+      await Promise.all([
+        paymentsCollection.updateOne(
+          { _id: insertResult.insertedId, status: "pending" },
+          {
+            $set: {
+              status: "failed",
+              failureReason: reason,
+              updatedAt: failTime,
+            },
+          }
+        ),
+        bookingsCollection.updateOne(
+          {
+            _id: booking._id,
+            activeCheckoutTranId: transactionId,
+            paymentStatus: { $nin: ["paid", "refunded"] },
+          },
+          {
+            $set: {
+              paymentStatus: "unpaid",
+              activeCheckoutTranId: null,
+              activeCheckoutExpiresAt: null,
+              updatedAt: failTime,
+            },
+          }
+        ),
+      ]);
+    };
+
     let apiResponse;
     try {
       apiResponse = await sslcz.init(sslPayload);
     } catch {
-      await db.collection("payments").updateOne(
-        { _id: insertResult.insertedId },
-        { $set: { status: "failed", updatedAt: new Date() } }
-      );
+      await releaseFailedInit("Gateway connection error");
       return res.status(502).json({
         success: false,
         message: "Failed to connect to SSLCommerz payment gateway",
@@ -412,9 +830,8 @@ export async function initiatePayment(req, res, next) {
     }
 
     if (!apiResponse?.GatewayPageURL) {
-      await db.collection("payments").updateOne(
-        { _id: insertResult.insertedId },
-        { $set: { status: "failed", updatedAt: new Date() } }
+      await releaseFailedInit(
+        apiResponse?.failedreason || "No GatewayPageURL returned"
       );
       return res.status(502).json({
         success: false,
@@ -424,10 +841,11 @@ export async function initiatePayment(req, res, next) {
       });
     }
 
-    await db.collection("payments").updateOne(
+    await paymentsCollection.updateOne(
       { _id: insertResult.insertedId },
       {
         $set: {
+          gatewayUrl: apiResponse.GatewayPageURL,
           sessionKey: apiResponse.sessionkey || "",
           updatedAt: new Date(),
         },
@@ -439,7 +857,7 @@ export async function initiatePayment(req, res, next) {
       data: {
         gatewayUrl: apiResponse.GatewayPageURL,
         transactionId,
-        amount: booking.totalAmount,
+        amount: authoritativeAmount,
       },
     });
   } catch (error) {
@@ -477,20 +895,27 @@ export async function handleSslSuccess(req, res) {
       return res.redirect(`${env.clientUrl}/payment/fail?reason=invalid_callback`);
     }
 
+    if (payment.status === "paid") {
+      return res.redirect(
+        303,
+        `${env.clientUrl}/payment/success?tranId=${encodeURIComponent(tran_id)}&bookingId=${encodeURIComponent(payment.bookingId)}`
+      );
+    }
+
+    if (payment.status === "refunded") {
+      return res.redirect(
+        303,
+        `${env.clientUrl}/payment/fail?tranId=${encodeURIComponent(tran_id)}&reason=transaction_refunded`
+      );
+    }
+
     const validated = await getSslCommerz().validate({ val_id });
-    const isValid =
-      ["VALID", "VALIDATED"].includes(validated?.status) &&
-      validated.tran_id === tran_id &&
-      Math.abs(Number(validated.amount) - payment.amount) < 0.01;
+    const isValid = isVerifiedGatewayPayload(validated, payment, tran_id);
 
     if (!isValid) {
-      if (payment.status !== "paid") {
-        await db.collection("payments").updateOne(
-          { _id: payment._id, status: { $ne: "paid" } },
-          { $set: { status: "failed", updatedAt: new Date() } }
-        );
-      }
+      // Do NOT alter existing pending/paid/refunded records on an unverified callback
       return res.redirect(
+        303,
         `${env.clientUrl}/payment/fail?tranId=${encodeURIComponent(tran_id)}&reason=verification_failed`
       );
     }
@@ -503,6 +928,7 @@ export async function handleSslSuccess(req, res) {
     });
 
     return res.redirect(
+      303,
       `${env.clientUrl}/payment/success?tranId=${encodeURIComponent(tran_id)}&bookingId=${encodeURIComponent(payment.bookingId)}`
     );
   } catch (error) {
@@ -510,7 +936,7 @@ export async function handleSslSuccess(req, res) {
     const query = tran_id
       ? `tranId=${encodeURIComponent(tran_id)}&reason=verification_failed`
       : "reason=invalid_callback";
-    return res.redirect(`${env.clientUrl}/payment/fail?${query}`);
+    return res.redirect(303, `${env.clientUrl}/payment/fail?${query}`);
   }
 }
 
@@ -538,19 +964,29 @@ export async function handleSslIpn(req, res) {
       });
     }
 
+    if (payment.status === "paid") {
+      return res.status(200).json({
+        success: true,
+        message: "IPN payment already verified",
+        data: {
+          transactionId: tran_id,
+          bookingId: payment.bookingId,
+          status: "paid",
+        },
+      });
+    }
+
+    if (payment.status === "refunded") {
+      return res.status(409).json({
+        success: false,
+        message: "Refunded transaction cannot accept late IPN settlement",
+      });
+    }
+
     const validated = await getSslCommerz().validate({ val_id });
-    const isValid =
-      ["VALID", "VALIDATED"].includes(validated?.status) &&
-      validated.tran_id === tran_id &&
-      Math.abs(Number(validated.amount) - payment.amount) < 0.01;
+    const isValid = isVerifiedGatewayPayload(validated, payment, tran_id);
 
     if (!isValid) {
-      if (payment.status !== "paid") {
-        await db.collection("payments").updateOne(
-          { _id: payment._id, status: { $ne: "paid" } },
-          { $set: { status: "failed", updatedAt: new Date() } }
-        );
-      }
       return res.status(400).json({
         success: false,
         message: "SSLCommerz val_id verification failed",
@@ -583,9 +1019,9 @@ export async function handleSslIpn(req, res) {
   }
 }
 
-async function markPaymentFailedIfUnpaid(tran_id) {
+async function markPaymentFailedIfUnpaid(tran_id, reason = "Gateway reported failure") {
   if (!tran_id) {
-    return;
+    return null;
   }
 
   const db = getDB();
@@ -593,52 +1029,100 @@ async function markPaymentFailedIfUnpaid(tran_id) {
     .collection("payments")
     .findOne({ transactionId: tran_id });
 
-  if (!payment || payment.status === "paid") {
-    return;
+  if (!payment || payment.status === "paid" || payment.status === "refunded") {
+    return payment;
+  }
+
+  // Reconcile with SSLCommerz first so a forged fail/cancel POST cannot cancel a paid transaction
+  try {
+    const sslcz = getSslCommerz();
+    const reconciliation = await reconcilePendingAttemptWithGateway(
+      sslcz,
+      payment
+    );
+    if (reconciliation.settled) {
+      return payment;
+    }
+  } catch {
+    // Proceed if gateway credentials unavailable in local test
   }
 
   const now = new Date();
 
-  await db.collection("payments").updateOne(
-    { _id: payment._id, status: { $ne: "paid" } },
-    { $set: { status: "failed", updatedAt: now } }
+  const failRes = await db.collection("payments").updateOne(
+    { _id: payment._id, status: { $nin: ["paid", "refunded"] } },
+    {
+      $set: {
+        status: "failed",
+        failureReason: reason,
+        updatedAt: now,
+      },
+    }
   );
 
-  if (ObjectId.isValid(String(payment.bookingId))) {
+  if (failRes.modifiedCount > 0 && ObjectId.isValid(String(payment.bookingId))) {
     await db.collection("bookings").updateOne(
       {
         _id: new ObjectId(String(payment.bookingId)),
-        paymentStatus: { $ne: "paid" },
+        paymentStatus: { $nin: ["paid", "refunded"] },
       },
-      { $set: { paymentStatus: "failed", updatedAt: now } }
+      {
+        $set: {
+          paymentStatus: "failed",
+          activeCheckoutTranId: null,
+          activeCheckoutExpiresAt: null,
+          updatedAt: now,
+        },
+      }
     );
   }
+
+  return payment;
 }
 
 export async function handleSslFail(req, res) {
   const { tran_id } = extractCallbackParams(req);
+  let bookingId = "";
 
   try {
-    await markPaymentFailedIfUnpaid(tran_id);
+    const payment = await markPaymentFailedIfUnpaid(
+      tran_id,
+      "Payment declined or failed at SSLCommerz"
+    );
+    bookingId = payment?.bookingId ? String(payment.bookingId) : "";
   } catch (error) {
     console.error("SSLCommerz fail callback error:", error);
   }
 
-  const suffix = tran_id ? `?tranId=${encodeURIComponent(tran_id)}` : "";
-  return res.redirect(`${env.clientUrl}/payment/fail${suffix}`);
+  const params = new URLSearchParams();
+  if (tran_id) params.set("tranId", tran_id);
+  if (bookingId) params.set("bookingId", bookingId);
+  const qs = params.toString();
+  return res.redirect(303, `${env.clientUrl}/payment/fail${qs ? `?${qs}` : ""}`);
 }
 
 export async function handleSslCancel(req, res) {
   const { tran_id } = extractCallbackParams(req);
+  let bookingId = "";
 
   try {
-    await markPaymentFailedIfUnpaid(tran_id);
+    const payment = await markPaymentFailedIfUnpaid(
+      tran_id,
+      "Checkout cancelled by customer"
+    );
+    bookingId = payment?.bookingId ? String(payment.bookingId) : "";
   } catch (error) {
     console.error("SSLCommerz cancel callback error:", error);
   }
 
-  const suffix = tran_id ? `?tranId=${encodeURIComponent(tran_id)}` : "";
-  return res.redirect(`${env.clientUrl}/payment/cancel${suffix}`);
+  const params = new URLSearchParams();
+  if (tran_id) params.set("tranId", tran_id);
+  if (bookingId) params.set("bookingId", bookingId);
+  const qs = params.toString();
+  return res.redirect(
+    303,
+    `${env.clientUrl}/payment/cancel${qs ? `?${qs}` : ""}`
+  );
 }
 
 export async function getPaymentByTransactionId(req, res, next) {
@@ -739,7 +1223,7 @@ export async function listManagerPayments(req, res, next) {
         .find({
           managerId: req.user.id,
           status: "completed",
-          paymentStatus: { $ne: "paid" },
+          paymentStatus: { $nin: ["paid", "refunded"] },
         })
         .sort({ completedAt: -1, createdAt: -1 })
         .toArray(),
@@ -794,7 +1278,7 @@ export async function listAdminPayments(req, res, next) {
           .collection("bookings")
           .find({
             status: "completed",
-            paymentStatus: { $ne: "paid" },
+            paymentStatus: { $nin: ["paid", "refunded"] },
           })
           .sort({ completedAt: -1, createdAt: -1 })
           .toArray(),
@@ -820,111 +1304,10 @@ export async function listAdminPayments(req, res, next) {
   }
 }
 
-export async function refundPaymentByAdmin(req, res, next) {
-  try {
-    const id = req.params.id;
-    if (!ObjectId.isValid(id)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid payment ID",
-      });
-    }
-
-    const db = getDB();
-    const existingPayment = await db
-      .collection("payments")
-      .findOne({ _id: new ObjectId(id) });
-
-    if (!existingPayment) {
-      return res.status(404).json({
-        success: false,
-        message: "Payment not found",
-      });
-    }
-
-    if (existingPayment.status !== "paid") {
-      return res.status(400).json({
-        success: false,
-        message: "Only paid transactions can be refunded",
-      });
-    }
-
-    const session = getClient().startSession();
-    let refundedPayment = null;
-
-    try {
-      await session.withTransaction(async () => {
-        const paymentsCollection = db.collection("payments");
-        const bookingsCollection = db.collection("bookings");
-
-        const current = await paymentsCollection.findOne(
-          { _id: new ObjectId(id) },
-          { session }
-        );
-
-        if (!current) {
-          const error = new Error("Payment not found");
-          error.statusCode = 404;
-          throw error;
-        }
-
-        if (current.status !== "paid") {
-          const error = new Error("Only paid transactions can be refunded");
-          error.statusCode = 400;
-          throw error;
-        }
-
-        const now = new Date();
-        const note =
-          typeof req.body?.note === "string" && req.body.note.trim()
-            ? req.body.note.trim()
-            : "Payment marked as refunded by admin";
-
-        refundedPayment = await paymentsCollection.findOneAndUpdate(
-          { _id: current._id },
-          {
-            $set: {
-              status: "refunded",
-              refundedAt: now,
-              updatedAt: now,
-            },
-          },
-          { session, returnDocument: "after" }
-        );
-
-        if (ObjectId.isValid(String(current.bookingId))) {
-          await bookingsCollection.updateOne(
-            { _id: new ObjectId(String(current.bookingId)) },
-            {
-              $set: {
-                paymentStatus: "refunded",
-                updatedAt: now,
-              },
-              $push: {
-                statusHistory: {
-                  status: "completed",
-                  changedBy: req.user.id,
-                  note,
-                  timestamp: now,
-                },
-              },
-            },
-            { session }
-          );
-        }
-      });
-    } finally {
-      await session.endSession();
-    }
-
-    const [enriched] = await enrichPayments([refundedPayment]);
-
-    res.status(200).json({
-      success: true,
-      message: "Payment refunded successfully",
-      data: enriched,
-    });
-  } catch (error) {
-    next(error);
-  }
+export async function refundPaymentByAdmin(req, res) {
+  return res.status(501).json({
+    success: false,
+    message:
+      "Direct gateway refunds are disabled because SSLCommerz merchant refund API credentials are not configured.",
+  });
 }

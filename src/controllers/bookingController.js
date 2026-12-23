@@ -1,5 +1,6 @@
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/db.js";
+import { createNotification } from "./notificationController.js";
 
 const NEXT_EVENT_STATUS = {
   confirmed: "preparation",
@@ -18,11 +19,57 @@ function buildUserLookupQuery(userId) {
 }
 
 function parseGuestCount(value) {
-  if (typeof value === "boolean" || value === "" || value === null) {
+  if (
+    typeof value !== "number" &&
+    (typeof value !== "string" || !/^\d+$/.test(value.trim()))
+  ) {
     return null;
   }
   const num = Number(value);
-  return Number.isInteger(num) && num >= 1 ? num : null;
+  return Number.isSafeInteger(num) && num >= 1 && num <= 50000 ? num : null;
+}
+
+function getDhakaTodayString() {
+  const dhakaMs = Date.now() + 6 * 60 * 60 * 1000;
+  return new Date(dhakaMs).toISOString().slice(0, 10);
+}
+
+function parseStrictFutureEventDate(rawValue) {
+  if (typeof rawValue !== "string") {
+    return null;
+  }
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const ymdMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (ymdMatch) {
+    const year = Number(ymdMatch[1]);
+    const month = Number(ymdMatch[2]);
+    const day = Number(ymdMatch[3]);
+    const utcCheck = new Date(Date.UTC(year, month - 1, day));
+    if (
+      utcCheck.getUTCFullYear() !== year ||
+      utcCheck.getUTCMonth() + 1 !== month ||
+      utcCheck.getUTCDate() !== day
+    ) {
+      return null;
+    }
+
+    const ymdStr = `${ymdMatch[1]}-${ymdMatch[2]}-${ymdMatch[3]}`;
+    if (ymdStr <= getDhakaTodayString()) {
+      return null;
+    }
+
+    return new Date(`${ymdStr}T12:00:00+06:00`);
+  }
+
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) {
+    return null;
+  }
+  return parsed;
 }
 
 export function formatBooking(doc, extras = {}) {
@@ -135,19 +182,19 @@ export async function createBooking(req, res, next) {
 
     const eventType =
       typeof body.eventType === "string" ? body.eventType.trim() : "";
-    if (!eventType) {
+    if (!eventType || eventType.length > 80) {
       return res.status(400).json({
         success: false,
-        message: "Event type is required",
+        message: "Event type is required (max 80 characters)",
       });
     }
 
     const location =
       typeof body.location === "string" ? body.location.trim() : "";
-    if (!location) {
+    if (!location || location.length > 300) {
       return res.status(400).json({
         success: false,
-        message: "Event location is required",
+        message: "Event location is required (max 300 characters)",
       });
     }
 
@@ -155,7 +202,7 @@ export async function createBooking(req, res, next) {
     if (guestCount === null) {
       return res.status(400).json({
         success: false,
-        message: "guestCount must be an integer of at least 1",
+        message: "guestCount must be a whole number between 1 and 50000",
       });
     }
 
@@ -165,25 +212,48 @@ export async function createBooking(req, res, next) {
         message: "Event date is required",
       });
     }
-    const eventDate = new Date(body.eventDate);
-    if (
-      Number.isNaN(eventDate.getTime()) ||
-      eventDate.getTime() <= Date.now()
-    ) {
+    const eventDate = parseStrictFutureEventDate(String(body.eventDate));
+    if (!eventDate) {
       return res.status(400).json({
         success: false,
-        message: "Event date must be a valid future date",
+        message:
+          "Event date must be a valid future calendar date (YYYY-MM-DD in Asia/Dhaka)",
       });
     }
 
     const specialInstructions =
       typeof body.specialInstructions === "string"
-        ? body.specialInstructions.trim()
+        ? body.specialInstructions.trim().slice(0, 1500)
         : "";
+
+    const rawIdempotencyKey =
+      req.headers["idempotency-key"] || body.idempotencyKey;
+    const idempotencyKey =
+      typeof rawIdempotencyKey === "string" &&
+      rawIdempotencyKey.trim().length >= 8 &&
+      rawIdempotencyKey.trim().length <= 128
+        ? rawIdempotencyKey.trim()
+        : "";
+
+    if (idempotencyKey) {
+      const existingIdempotent = await db.collection("bookings").findOne({
+        customerId: req.user.id,
+        idempotencyKey,
+      });
+      if (existingIdempotent) {
+        const [enrichedExisting] = await enrichBookings([existingIdempotent]);
+        return res.status(200).json({
+          success: true,
+          message: "Booking request already recorded",
+          data: enrichedExisting,
+        });
+      }
+    }
 
     const pkg = await db.collection("packages").findOne({
       _id: new ObjectId(packageId),
       isActive: true,
+      isAdminHidden: { $ne: true },
       isDeleted: { $ne: true },
     });
 
@@ -198,7 +268,11 @@ export async function createBooking(req, res, next) {
       .collection("user")
       .findOne(buildUserLookupQuery(String(pkg.managerId)));
 
-    if (!managerDoc || managerDoc.isActive === false) {
+    if (
+      !managerDoc ||
+      managerDoc.isActive === false ||
+      managerDoc.role !== "manager"
+    ) {
       return res.status(400).json({
         success: false,
         message: "This catering manager account is currently unavailable",
@@ -214,20 +288,32 @@ export async function createBooking(req, res, next) {
 
     const categoryIdStr = String(pkg.categoryId);
     const categoryDoc = ObjectId.isValid(categoryIdStr)
-      ? await db
-          .collection("categories")
-          .findOne({ _id: new ObjectId(categoryIdStr) })
+      ? await db.collection("categories").findOne({
+          _id: new ObjectId(categoryIdStr),
+          isActive: { $ne: false },
+        })
       : null;
-    const categoryNameSnapshot = categoryDoc?.name || "";
 
-    // Server-side authoritative pricing & immutable snapshots
-    const totalAmount = pkg.pricePerPerson * guestCount;
+    if (!categoryDoc) {
+      return res.status(400).json({
+        success: false,
+        message: "This package category is currently inactive",
+      });
+    }
+    const categoryNameSnapshot = categoryDoc.name || "";
+
+    // Server-side authoritative pricing in integer paisa & immutable snapshots
+    const pricePerPersonMinor = Math.round(Number(pkg.pricePerPerson) * 100);
+    const totalAmount = Number(
+      ((pricePerPersonMinor * guestCount) / 100).toFixed(2)
+    );
     const now = new Date();
 
     const newBooking = {
       customerId: req.user.id,
       managerId: String(pkg.managerId),
       packageId: String(pkg._id),
+      ...(idempotencyKey ? { idempotencyKey } : {}),
       packageNameSnapshot: pkg.name || "",
       packageImageSnapshot: pkg.image || "",
       categoryNameSnapshot,
@@ -257,6 +343,31 @@ export async function createBooking(req, res, next) {
     };
 
     const result = await db.collection("bookings").insertOne(newBooking);
+    const createdBookingId = String(result.insertedId);
+
+    await Promise.all([
+      createNotification({
+        recipientId: String(pkg.managerId),
+        bookingId: createdBookingId,
+        eventKey: `manager_booking_request:${createdBookingId}`,
+        type: "new_booking_request",
+        title: "New Catering Booking Request",
+        message: `New request for "${pkg.name}" (${guestCount} guests, ৳${Number(totalAmount).toLocaleString()}).`,
+        link: "/dashboard/manager/requests",
+        createdAt: now,
+      }).catch(() => {}),
+      createNotification({
+        recipientId: req.user.id,
+        bookingId: createdBookingId,
+        eventKey: `customer_booking_submitted:${createdBookingId}`,
+        type: "booking_submitted",
+        title: "Fixed-Price Booking Request Submitted",
+        message: `Your request for "${pkg.name}" (${guestCount} guests, fixed total ৳${Number(totalAmount).toLocaleString()}) is awaiting manager confirmation.`,
+        link: `/dashboard/customer/bookings/${createdBookingId}`,
+        createdAt: now,
+      }).catch(() => {}),
+    ]);
+
     const [enriched] = await enrichBookings([
       { ...newBooking, _id: result.insertedId },
     ]);
@@ -426,7 +537,7 @@ export async function cancelMyBooking(req, res, next) {
     const now = new Date();
 
     const updated = await bookingsCollection.findOneAndUpdate(
-      { _id: booking._id, status: "pending" },
+      { _id: booking._id, customerId: req.user.id, status: "pending" },
       {
         $set: {
           status: "cancelled",
@@ -561,7 +672,7 @@ export async function respondToBookingRequest(req, res, next) {
     const now = new Date();
 
     const updated = await bookingsCollection.findOneAndUpdate(
-      { _id: booking._id, status: "pending" },
+      { _id: booking._id, managerId: req.user.id, status: "pending" },
       {
         $set: {
           status: nextStatus,
@@ -585,6 +696,24 @@ export async function respondToBookingRequest(req, res, next) {
         message: "Only pending booking requests can be accepted or rejected",
       });
     }
+
+    const pkgLabel = updated.packageNameSnapshot || "Catering Package";
+    await createNotification({
+      recipientId: String(updated.customerId),
+      bookingId: String(updated._id),
+      eventKey: `booking_stage:${String(updated._id)}:${nextStatus}`,
+      type: nextStatus === "confirmed" ? "booking_confirmed" : "booking_rejected",
+      title:
+        nextStatus === "confirmed"
+          ? "Booking Request Accepted"
+          : "Booking Request Declined",
+      message:
+        nextStatus === "confirmed"
+          ? `Your booking request for "${pkgLabel}" has been accepted by the caterer.${note ? ` Note: ${note}` : ""}`
+          : `Your booking request for "${pkgLabel}" could not be accepted.${note ? ` Reason: ${note}` : ""}`,
+      link: `/dashboard/customer/bookings/${String(updated._id)}`,
+      createdAt: now,
+    }).catch(() => {});
 
     const [enriched] = await enrichBookings([updated]);
 
@@ -653,7 +782,7 @@ export async function updateEventStatus(req, res, next) {
     }
 
     const updated = await bookingsCollection.findOneAndUpdate(
-      { _id: booking._id, status: booking.status },
+      { _id: booking._id, managerId: req.user.id, status: booking.status },
       {
         $set: setFields,
         $push: {
@@ -674,6 +803,26 @@ export async function updateEventStatus(req, res, next) {
         message: "Invalid status transition",
       });
     }
+
+    const stageTitles = {
+      preparation: "Kitchen Preparation Started",
+      in_progress: "Catering Service In Progress",
+      completed: "Event Completed — Payment Unlocked",
+    };
+    const pkgTitle = updated.packageNameSnapshot || "Catering Package";
+    await createNotification({
+      recipientId: String(updated.customerId),
+      bookingId: String(updated._id),
+      eventKey: `booking_stage:${String(updated._id)}:${status}`,
+      type: `booking_${status}`,
+      title: stageTitles[status] || "Event Status Updated",
+      message:
+        status === "completed"
+          ? `Your "${pkgTitle}" catering service is completed! Complete SSLCommerz checkout (৳${Number(updated.totalAmount || 0).toLocaleString()}) from your booking details page.`
+          : `Your "${pkgTitle}" event has moved to ${status.replace("_", " ")}.${note ? ` Note: ${note}` : ""}`,
+      link: `/dashboard/customer/bookings/${String(updated._id)}`,
+      createdAt: now,
+    }).catch(() => {});
 
     const [enriched] = await enrichBookings([updated]);
 
@@ -811,10 +960,14 @@ export async function moderateBookingByAdmin(req, res, next) {
     const now = new Date();
 
     if (action === "cancel") {
-      if (booking.paymentStatus === "paid") {
+      if (
+        booking.paymentStatus === "paid" ||
+        booking.paymentStatus === "refunded"
+      ) {
         return res.status(400).json({
           success: false,
-          message: "Cannot cancel a booking that has already been paid",
+          message:
+            "Cannot cancel a booking that has already been paid or refunded",
         });
       }
 
@@ -825,8 +978,38 @@ export async function moderateBookingByAdmin(req, res, next) {
         });
       }
 
+      const blockingPayment = await getDB()
+        .collection("payments")
+        .findOne({
+          bookingId: String(booking._id),
+          $or: [
+            { status: { $in: ["paid", "refunded"] } },
+            { status: "pending", expiresAt: { $gt: now } },
+          ],
+        });
+
+      if (blockingPayment) {
+        return res.status(409).json({
+          success: false,
+          message:
+            blockingPayment.status === "pending"
+              ? "Cannot cancel this booking while a live SSLCommerz checkout session is active"
+              : "Cannot cancel a booking with a settled payment record",
+        });
+      }
+
       const updated = await bookingsCollection.findOneAndUpdate(
-        { _id: booking._id },
+        {
+          _id: booking._id,
+          status: { $ne: "cancelled" },
+          paymentStatus: { $nin: ["paid", "refunded"] },
+          $or: [
+            { activeCheckoutTranId: { $exists: false } },
+            { activeCheckoutTranId: null },
+            { activeCheckoutTranId: "" },
+            { activeCheckoutExpiresAt: { $lte: now } },
+          ],
+        },
         {
           $set: {
             status: "cancelled",
@@ -844,7 +1027,25 @@ export async function moderateBookingByAdmin(req, res, next) {
         { returnDocument: "after" }
       );
 
+      if (!updated) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Booking state changed or a payment checkout became active; please refresh and try again",
+        });
+      }
+
       const [enriched] = await enrichBookings([updated]);
+      await createNotification({
+        recipientId: String(updated.customerId),
+        bookingId: String(updated._id),
+        eventKey: `booking_stage:${String(updated._id)}:cancelled`,
+        type: "booking_cancelled",
+        title: "Booking Cancelled by Admin",
+        message: `Your booking for "${updated.packageNameSnapshot || "Catering Package"}" was cancelled by platform administration.${note ? ` Note: ${note}` : ""}`,
+        link: `/dashboard/customer/bookings/${String(updated._id)}`,
+        createdAt: now,
+      }).catch(() => {});
       return res.status(200).json({
         success: true,
         message: "Booking cancelled by admin",

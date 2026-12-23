@@ -33,7 +33,7 @@ export async function listPublicCategories(req, res, next) {
   try {
     const categories = await getDB()
       .collection("categories")
-      .find({ isActive: true })
+      .find({ isActive: { $ne: false } })
       .sort({ name: 1 })
       .toArray();
 
@@ -87,7 +87,10 @@ export async function getCategoryById(req, res, next) {
   try {
     const category = await getDB()
       .collection("categories")
-      .findOne(buildCategoryIdQuery(req.params.id));
+      .findOne({
+        ...buildCategoryIdQuery(req.params.id),
+        isActive: { $ne: false },
+      });
 
     if (!category) {
       return res.status(404).json({
@@ -110,10 +113,10 @@ export async function createCategory(req, res, next) {
     const body = req.body || {};
     const name = typeof body.name === "string" ? body.name.trim() : "";
 
-    if (!name) {
+    if (!name || name.length > 80) {
       return res.status(400).json({
         success: false,
-        message: "Category name is required",
+        message: "Category name is required (max 80 characters)",
       });
     }
 
@@ -126,8 +129,23 @@ export async function createCategory(req, res, next) {
     }
 
     const description =
-      typeof body.description === "string" ? body.description.trim() : "";
+      typeof body.description === "string"
+        ? body.description.trim().slice(0, 500)
+        : "";
     const image = typeof body.image === "string" ? body.image.trim() : "";
+    if (image) {
+      try {
+        const parsed = new URL(image);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+          throw new Error("Invalid scheme");
+        }
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "Category image must be a valid http(s) URL",
+        });
+      }
+    }
     const isActive = typeof body.isActive === "boolean" ? body.isActive : true;
 
     const collection = getDB().collection("categories");
