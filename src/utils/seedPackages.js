@@ -11,7 +11,7 @@ const DEMO_MANAGER = {
   businessDescription:
     "Full-service culinary team specializing in Dhaka wedding banquets, corporate buffets, and curated family celebrations.",
   businessImage:
-    "https://images.unsplash.com/photo-1555244162-803834f70033?auto=format&fit=crop&w=1200&q=80",
+    "https://images.unsplash.com/photo-1722477936580-84aa10762b0b?auto=format&fit=crop&w=1200&q=80",
 };
 
 const REQUIRED_SLUGS = [
@@ -29,7 +29,7 @@ const DEMO_PACKAGES = [
     description:
       "Signature Old Dhaka style mutton kacchi feast with traditional starters, roast, and royal desserts for grand wedding receptions.",
     image:
-      "https://images.unsplash.com/photo-1519741497674-611481863552?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1633945274405-b6c8069047b0?auto=format&fit=crop&w=1200&q=80",
     pricePerPerson: 1600,
     minGuests: 150,
     isFeatured: true,
@@ -74,7 +74,7 @@ const DEMO_PACKAGES = [
     description:
       "Vibrant pre-wedding feast featuring live phuchka, smoky kababs, and aromatic morog polao for lively holud evenings.",
     image:
-      "https://images.unsplash.com/photo-1530103862676-de8c9debad1d?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1631515243349-e0cb75fb8d3a?auto=format&fit=crop&w=1200&q=80",
     pricePerPerson: 950,
     minGuests: 100,
     isFeatured: false,
@@ -113,7 +113,7 @@ const DEMO_PACKAGES = [
     description:
       "Individually packed, punctual corporate lunch boxes crafted for board meetings, training workshops, and office seminars.",
     image:
-      "https://images.unsplash.com/photo-1555244162-803834f70033?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1686724790746-1edf2978cf9e?auto=format&fit=crop&w=1200&q=80",
     pricePerPerson: 450,
     minGuests: 30,
     isFeatured: true,
@@ -152,7 +152,7 @@ const DEMO_PACKAGES = [
     description:
       "Polished full-service buffet with grilled mains, fresh salads, and gourmet desserts for corporate conferences and AGM dinners.",
     image:
-      "https://images.unsplash.com/photo-1504674900247-0877df9cc836?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1555244162-803834f70033?auto=format&fit=crop&w=1200&q=80",
     pricePerPerson: 1150,
     minGuests: 60,
     isFeatured: false,
@@ -197,7 +197,7 @@ const DEMO_PACKAGES = [
     description:
       "Crowd-pleasing mix of crispy finger foods, creamy pasta, and sweet treats tailored for kids and adult birthday parties.",
     image:
-      "https://images.unsplash.com/photo-1464349095431-e9a21285b5f3?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1648808692677-017af08104d6?auto=format&fit=crop&w=1200&q=80",
     pricePerPerson: 550,
     minGuests: 35,
     isFeatured: true,
@@ -236,7 +236,7 @@ const DEMO_PACKAGES = [
     description:
       "Smoky charcoal-grilled meats, freshly baked naan, and chilled mocktails prepared live for rooftop and garden gatherings.",
     image:
-      "https://images.unsplash.com/photo-1529692236671-f1f6cf9683ba?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1705359573325-f2006d5e459f?auto=format&fit=crop&w=1200&q=80",
     pricePerPerson: 850,
     minGuests: 40,
     isFeatured: true,
@@ -275,7 +275,7 @@ const DEMO_PACKAGES = [
     description:
       "Hearty, travel-ready Bengali comfort spread designed for resort day-outs, alumni picnics, and open-air team retreats.",
     image:
-      "https://images.unsplash.com/photo-1544025162-d76694265947?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1589778655375-3e622a9fc91c?auto=format&fit=crop&w=1200&q=80",
     pricePerPerson: 620,
     minGuests: 50,
     isFeatured: false,
@@ -314,7 +314,7 @@ const DEMO_PACKAGES = [
     description:
       "Warm, homestyle Bengali dawat menu ideal for family reunions, aqiqah, milad, and anniversary dinners at home.",
     image:
-      "https://images.unsplash.com/photo-1414235077428-338989a2e8c0?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1542367592-8849eb950fd8?auto=format&fit=crop&w=1200&q=80",
     pricePerPerson: 780,
     minGuests: 30,
     isFeatured: false,

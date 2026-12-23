@@ -7,7 +7,7 @@ const coreCategories = [
     description:
       "Elegant multi-course menus and buffet spreads for wedding receptions, engagements, and holud ceremonies.",
     image:
-      "https://images.unsplash.com/photo-1519741497674-611481863552?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1631515242808-497c3fbd3972?auto=format&fit=crop&w=1200&q=80",
   },
   {
     name: "Corporate Catering",
@@ -15,7 +15,7 @@ const coreCategories = [
     description:
       "Reliable lunch boxes, conference buffets, and tea-break service for meetings, seminars, and company events.",
     image:
-      "https://images.unsplash.com/photo-1555244162-803834f70033?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1671612451404-f4f8fc5fe25e?auto=format&fit=crop&w=1200&q=80",
   },
   {
     name: "Birthday Catering",
@@ -23,7 +23,7 @@ const coreCategories = [
     description:
       "Fun, crowd-pleasing menus with snacks, main dishes, and desserts for birthday parties of every size.",
     image:
-      "https://images.unsplash.com/photo-1464349095431-e9a21285b5f3?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1631857455684-a54a2f03665f?auto=format&fit=crop&w=1200&q=80",
   },
   {
     name: "Outdoor Catering",
@@ -31,7 +31,7 @@ const coreCategories = [
     description:
       "Barbecue, live-station, and open-air catering for picnics, garden parties, and outdoor gatherings.",
     image:
-      "https://images.unsplash.com/photo-1529692236671-f1f6cf9683ba?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1762216444265-a675abbb48dd?auto=format&fit=crop&w=1200&q=80",
   },
   {
     name: "Family Event Catering",
@@ -39,7 +39,7 @@ const coreCategories = [
     description:
       "Warm, home-style menus for family reunions, aqiqah, milad, and other get-togethers.",
     image:
-      "https://images.unsplash.com/photo-1414235077428-338989a2e8c0?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1742281257687-092746ad6021?auto=format&fit=crop&w=1200&q=80",
   },
 ];
 
