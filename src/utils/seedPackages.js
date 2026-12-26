@@ -4,7 +4,6 @@ import { initAuth, getAuth } from "../config/auth.js";
 const DEMO_MANAGER = {
   name: "Tariq Rahman",
   email: "manager@dinedeck.com",
-  password: "Manager123!",
   phone: "+880 1711-223344",
   address: "House 24, Road 11, Banani, Dhaka",
   businessName: "Dhaka Royal Catering",
@@ -359,12 +358,23 @@ async function seedPackages() {
     const managerEmail = DEMO_MANAGER.email.trim().toLowerCase();
 
     let manager = await userCollection.findOne({ email: managerEmail });
-    if (!manager) {
+    const isNewManager = !manager;
+    if (isNewManager) {
+      const seedPassword =
+        typeof process.env.SEED_MANAGER_PASSWORD === "string"
+          ? process.env.SEED_MANAGER_PASSWORD.trim()
+          : "";
+      if (!seedPassword) {
+        throw new Error(
+          "SEED_MANAGER_PASSWORD environment variable is required to create a new demo manager account."
+        );
+      }
+
       const created = await getAuth().api.signUpEmail({
         body: {
           name: DEMO_MANAGER.name,
           email: managerEmail,
-          password: DEMO_MANAGER.password,
+          password: seedPassword,
         },
       });
       if (!created?.user) {
@@ -387,7 +397,7 @@ async function seedPackages() {
       {
         $set: {
           role: "manager",
-          isActive: true,
+          ...(isNewManager ? { isActive: true } : {}),
           phone: DEMO_MANAGER.phone,
           address: DEMO_MANAGER.address,
           businessName: DEMO_MANAGER.businessName,

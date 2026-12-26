@@ -4,7 +4,7 @@ import { env } from "./env.js";
 let client = null;
 let db = null;
 
-async function ensureIndexes(database) {
+async function ensureIndexes(db) {
   const specs = [
     {
       collection: "categories",
@@ -72,11 +72,6 @@ async function ensureIndexes(database) {
     },
     {
       collection: "reviews",
-      keys: { bookingId: 1 },
-      options: { unique: true, name: "uniq_review_booking" },
-    },
-    {
-      collection: "reviews",
       keys: { packageId: 1, createdAt: -1 },
       options: { name: "idx_reviews_package_created" },
     },
@@ -97,10 +92,41 @@ async function ensureIndexes(database) {
     },
   ];
 
+  let reviewIndexes = [];
+  try {
+    reviewIndexes = await db.collection("reviews").indexes();
+  } catch (err) {
+    if (err?.code !== 26 && err?.codeName !== "NamespaceNotFound") {
+      console.warn(
+        "Index inspection warning on reviews:",
+        err?.message || err
+      );
+    }
+  }
+
+  const hasUniqueReviewBookingIndex =
+    Array.isArray(reviewIndexes) &&
+    reviewIndexes.some(
+      (idx) =>
+        idx?.unique === true &&
+        !idx?.partialFilterExpression &&
+        idx?.key &&
+        Object.keys(idx.key).length === 1 &&
+        idx.key.bookingId === 1
+    );
+
+  if (!hasUniqueReviewBookingIndex) {
+    specs.push({
+      collection: "reviews",
+      keys: { bookingId: 1 },
+      options: { unique: true, name: "uniq_review_booking" },
+    });
+  }
+
   await Promise.all(
     specs.map(async ({ collection, keys, options }) => {
       try {
-        await database.collection(collection).createIndex(keys, options);
+        await db.collection(collection).createIndex(keys, options);
       } catch (err) {
         console.warn(
           `Index warning on ${collection} (${options.name}):`,

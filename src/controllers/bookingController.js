@@ -35,47 +35,62 @@ function parseGuestCount(value) {
   return Number.isSafeInteger(num) && num >= 1 && num <= 50000 ? num : null;
 }
 
-function getDhakaTodayString() {
-  const dhakaMs = Date.now() + 6 * 60 * 60 * 1000;
+function toDhakaDateString(dateValue) {
+  const dateObj = dateValue instanceof Date ? dateValue : new Date(dateValue);
+  if (Number.isNaN(dateObj.getTime())) {
+    return "";
+  }
+  const dhakaMs = dateObj.getTime() + 6 * 60 * 60 * 1000;
   return new Date(dhakaMs).toISOString().slice(0, 10);
 }
 
-function parseStrictFutureEventDate(rawValue) {
+function getDhakaTodayString() {
+  return toDhakaDateString(new Date());
+}
+
+export function parseStrictFutureEventDate(rawValue) {
   if (typeof rawValue !== "string") {
     return null;
   }
   const trimmed = rawValue.trim();
-  if (!trimmed) {
-    return null;
-  }
-
   const ymdMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (ymdMatch) {
-    const year = Number(ymdMatch[1]);
-    const month = Number(ymdMatch[2]);
-    const day = Number(ymdMatch[3]);
-    const utcCheck = new Date(Date.UTC(year, month - 1, day));
-    if (
-      utcCheck.getUTCFullYear() !== year ||
-      utcCheck.getUTCMonth() + 1 !== month ||
-      utcCheck.getUTCDate() !== day
-    ) {
-      return null;
-    }
-
-    const ymdStr = `${ymdMatch[1]}-${ymdMatch[2]}-${ymdMatch[3]}`;
-    if (ymdStr <= getDhakaTodayString()) {
-      return null;
-    }
-
-    return new Date(`${ymdStr}T12:00:00+06:00`);
-  }
-
-  const parsed = new Date(trimmed);
-  if (Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) {
+  if (!ymdMatch) {
     return null;
   }
-  return parsed;
+
+  const year = Number(ymdMatch[1]);
+  const month = Number(ymdMatch[2]);
+  const day = Number(ymdMatch[3]);
+  const utcCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utcCheck.getUTCFullYear() !== year ||
+    utcCheck.getUTCMonth() + 1 !== month ||
+    utcCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  const ymdStr = `${ymdMatch[1]}-${ymdMatch[2]}-${ymdMatch[3]}`;
+  if (ymdStr <= getDhakaTodayString()) {
+    return null;
+  }
+
+  return new Date(`${ymdStr}T12:00:00+06:00`);
+}
+
+function isEquivalentBookingPayload(
+  existingBooking,
+  { packageId, eventDate, guestCount }
+) {
+  if (!existingBooking) {
+    return false;
+  }
+  return (
+    String(existingBooking.packageId) === String(packageId) &&
+    Number(existingBooking.guestCount) === Number(guestCount) &&
+    toDhakaDateString(existingBooking.eventDate) ===
+      toDhakaDateString(eventDate)
+  );
 }
 
 export function formatBooking(doc, extras = {}) {
@@ -212,13 +227,13 @@ export async function createBooking(req, res, next) {
       });
     }
 
-    if (!body.eventDate) {
+    if (typeof body.eventDate !== "string" || !body.eventDate.trim()) {
       return res.status(400).json({
         success: false,
         message: "Event date is required",
       });
     }
-    const eventDate = parseStrictFutureEventDate(String(body.eventDate));
+    const eventDate = parseStrictFutureEventDate(body.eventDate);
     if (!eventDate) {
       return res.status(400).json({
         success: false,
@@ -247,6 +262,19 @@ export async function createBooking(req, res, next) {
         idempotencyKey,
       });
       if (existingIdempotent) {
+        if (
+          !isEquivalentBookingPayload(existingIdempotent, {
+            packageId,
+            eventDate,
+            guestCount,
+          })
+        ) {
+          return res.status(409).json({
+            success: false,
+            message:
+              "Idempotency key has already been used for a different booking payload",
+          });
+        }
         const [enrichedExisting] = await enrichBookings([existingIdempotent]);
         return res.status(200).json({
           success: true,
@@ -308,7 +336,6 @@ export async function createBooking(req, res, next) {
     }
     const categoryNameSnapshot = categoryDoc.name || "";
 
-    // Server-side authoritative pricing in integer paisa & immutable snapshots
     const pricePerPersonMinor = Math.round(Number(pkg.pricePerPerson) * 100);
     const totalAmount = Number(
       ((pricePerPersonMinor * guestCount) / 100).toFixed(2)
@@ -352,16 +379,25 @@ export async function createBooking(req, res, next) {
     try {
       result = await db.collection("bookings").insertOne(newBooking);
     } catch (err) {
-      if (
-        err?.code === 11000 &&
-        idempotencyKey &&
-        String(err?.message || "").includes("uniq_booking_customer_idempotency")
-      ) {
+      if (err?.code === 11000 && idempotencyKey) {
         const existingIdempotent = await db.collection("bookings").findOne({
           customerId: req.user.id,
           idempotencyKey,
         });
         if (existingIdempotent) {
+          if (
+            !isEquivalentBookingPayload(existingIdempotent, {
+              packageId,
+              eventDate,
+              guestCount,
+            })
+          ) {
+            return res.status(409).json({
+              success: false,
+              message:
+                "Idempotency key has already been used for a different booking payload",
+            });
+          }
           const [enrichedExisting] = await enrichBookings([existingIdempotent]);
           return res.status(200).json({
             success: true,
@@ -528,15 +564,20 @@ export async function getBookingById(req, res, next) {
       });
     }
 
-    const [enrichedList, paymentDoc] = await Promise.all([
+    const [enrichedList, paymentDocs] = await Promise.all([
       enrichBookings([booking]),
       db
         .collection("payments")
-        .findOne(
-          { bookingId: { $in: [String(booking._id), booking._id] } },
-          { sort: { createdAt: -1 } }
-        ),
+        .find({ bookingId: { $in: [String(booking._id), booking._id] } })
+        .sort({ createdAt: -1 })
+        .toArray(),
     ]);
+
+    const paymentDoc =
+      paymentDocs.find((p) => p.status === "paid") ||
+      paymentDocs.find((p) => p.status === "refunded") ||
+      paymentDocs[0] ||
+      null;
 
     const payment = paymentDoc
       ? {
@@ -548,6 +589,7 @@ export async function getBookingById(req, res, next) {
           paymentMethod: paymentDoc.paymentMethod || "",
           status: paymentDoc.status || "",
           paidAt: paymentDoc.paidAt || null,
+          refundedAt: paymentDoc.refundedAt || null,
           createdAt: paymentDoc.createdAt || null,
         }
       : null;

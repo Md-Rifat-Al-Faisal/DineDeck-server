@@ -1,16 +1,6 @@
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/db.js";
 
-let indexReady = false;
-
-export async function ensureReviewIndex() {
-  if (indexReady) return;
-  await getDB()
-    .collection("reviews")
-    .createIndex({ bookingId: 1 }, { unique: true });
-  indexReady = true;
-}
-
 function formatPrivateReview(doc, customerDoc) {
   return {
     id: String(doc._id),
@@ -198,8 +188,6 @@ export async function createReview(req, res, next) {
         message: "You have already reviewed this booking",
       });
     }
-
-    await ensureReviewIndex();
 
     const now = new Date();
     const newReview = {

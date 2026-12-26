@@ -27,7 +27,7 @@ function isValidHttpUrl(value, allowEmpty = false) {
   }
 }
 
-function validateMenuItems(menuItems) {
+export function validateMenuItems(menuItems) {
   if (!Array.isArray(menuItems) || menuItems.length === 0) {
     return {
       valid: false,
@@ -71,10 +71,10 @@ function validateMenuItems(menuItems) {
 
     const description =
       typeof item.description === "string" ? item.description.trim() : "";
-    if (description.length > 500) {
+    if (!description || description.length > 500) {
       return {
         valid: false,
-        message: `Menu item #${i + 1} description must not exceed 500 characters`,
+        message: `Menu item #${i + 1} description is required (1–500 characters)`,
       };
     }
 
@@ -997,7 +997,6 @@ export async function getPublicPackageById(req, res, next) {
         .toArray(),
     ]);
 
-    // Enforce consistent provider & category public eligibility
     if (!categoryDoc || !managerDoc) {
       return res.status(404).json({
         success: false,
@@ -1021,7 +1020,6 @@ export async function getPublicPackageById(req, res, next) {
       ratingSummary
     );
 
-    // Expose only public business-facing caterer fields (omit personal email)
     const publicBusinessProfile = {
       id: String(managerDoc._id),
       name: managerDoc.name || "",

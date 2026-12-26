@@ -87,86 +87,154 @@ function sanitizeUntrustedCatalogField(value, maxLen = 220) {
     .slice(0, maxLen);
 }
 
-function parseNumericToken(rawNumber, rawSuffix = "") {
+const CATEGORY_KEYWORDS = [
+  {
+    hint: "wedding",
+    pattern: /\b(wedding|holud|nikah|reception|bridal|marriage)\b/i,
+  },
+  {
+    hint: "corporate",
+    pattern:
+      /\b(corporate|office|seminar|conference|meeting|agm|lunch\s*box|executive)\b/i,
+  },
+  {
+    hint: "birthday",
+    pattern: /\b(birthday|kids|party|anniversary)\b/i,
+  },
+  {
+    hint: "outdoor",
+    pattern: /\b(outdoor|bbq|grill|picnic|garden|rooftop|retreat)\b/i,
+  },
+  {
+    hint: "family",
+    pattern: /\b(family|dawat|reunion|aqiqah|milad|homestyle)\b/i,
+  },
+];
+
+function parseGuestToken(rawNumber) {
+  if (!rawNumber) return null;
+  const cleaned = String(rawNumber).replace(/,/g, "");
+  if (!/^\d+$/.test(cleaned)) return null;
+  const parsed = Number(cleaned);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 50000
+    ? parsed
+    : null;
+}
+
+function parseBudgetToken(rawNumber, rawSuffix = "") {
   if (!rawNumber) return null;
   const cleaned = Number(String(rawNumber).replace(/,/g, ""));
   if (!Number.isFinite(cleaned) || cleaned <= 0) return null;
   const suffix = String(rawSuffix || "").trim().toLowerCase();
+  let value = cleaned;
   if (suffix === "k") {
-    return Math.round(cleaned * 1000);
+    value = cleaned * 1000;
+  } else if (suffix === "lakh" || suffix === "lac") {
+    value = cleaned * 100000;
   }
-  if (suffix === "lakh" || suffix === "lac") {
-    return Math.round(cleaned * 100000);
+  const rounded = Math.round(value * 100) / 100;
+  return rounded > 0 ? rounded : null;
+}
+
+function extractGuestCountFromText(text) {
+  const matches = [
+    ...text.matchAll(
+      /\b(\d[\d,]{0,6})\s*(?:guests?|people|persons?|pax|attendees?|heads?)\b/gi
+    ),
+  ];
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const parsed = parseGuestToken(matches[i][1]);
+    if (parsed !== null) {
+      return parsed;
+    }
   }
-  return Math.round(cleaned);
+  return null;
+}
+
+function extractBudgetFromText(text) {
+  const patterns = [
+    /\b(?:budget|under|within|below|max(?:imum)?|up\s*to)\s*(?:of|is|for|:|=)?\s*(?:around|about|approx(?:imately)?)?\s*(?:৳|\b(?:bdt|tk\.?|taka)\b)?\s*(\d[\d,]*(?:\.\d+)?)\s*(k|lakh|lac)?\b(?!\s*(?:guests?|people|persons?|pax|attendees?|heads?|items?|dishes|courses?|days?|hours?|mins?|minutes?|months?|years?|%)\b)/gi,
+    /(?:৳|\b(?:bdt|tk\.?|taka))\s*(\d[\d,]*(?:\.\d+)?)\s*(k|lakh|lac)?\b/gi,
+    /\b(\d[\d,]*(?:\.\d+)?)\s*(k|lakh|lac)?\s*(?:৳|(?:bdt|tk\.?|taka)\b)/gi,
+  ];
+
+  for (const pattern of patterns) {
+    const matches = [...text.matchAll(pattern)];
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const parsed = parseBudgetToken(matches[i][1], matches[i][2]);
+      if (parsed !== null) {
+        return parsed;
+      }
+    }
+  }
+
+  return null;
+}
+
+function extractCategoryHintsFromText(text) {
+  const hints = [];
+  for (const entry of CATEGORY_KEYWORDS) {
+    if (entry.pattern.test(text)) {
+      hints.push(entry.hint);
+    }
+  }
+  return hints;
 }
 
 export function extractEventCriteria(message, history = []) {
-  const recentUserText = [
-    ...history
-      .filter((turn) => turn.role === "user")
-      .slice(-2)
-      .map((turn) => turn.text),
-    message,
-  ].join(" \n ");
+  const priorUserTurnsNewestFirst = Array.isArray(history)
+    ? history
+        .filter(
+          (turn) =>
+            turn &&
+            turn.role === "user" &&
+            typeof turn.text === "string" &&
+            turn.text.trim()
+        )
+        .map((turn) => turn.text.trim())
+        .reverse()
+    : [];
 
-  // Prefer numbers from the latest user message first, falling back to recent user context
-  const sources = [message, recentUserText];
+  const sources = [
+    ...(typeof message === "string" && message.trim() ? [message.trim()] : []),
+    ...priorUserTurnsNewestFirst,
+  ];
 
   let guestCount = null;
   for (const source of sources) {
-    const guestMatch = source.match(
-      /\b(\d[\d,]{0,5})\s*(?:guests?|people|persons?|pax|attendees?|heads?)\b/i
-    );
-    if (guestMatch) {
-      const parsed = parseNumericToken(guestMatch[1]);
-      if (parsed && parsed >= 1 && parsed <= 50000) {
-        guestCount = parsed;
-        break;
-      }
+    const extracted = extractGuestCountFromText(source);
+    if (extracted !== null) {
+      guestCount = extracted;
+      break;
     }
   }
 
   let budgetBdt = null;
   for (const source of sources) {
-    const currencyPrefix = source.match(
-      /(?:৳|bdt|tk\.?|taka)\s*(\d[\d,]*(?:\.\d+)?)\s*(k|lakh|lac)?\b/i
-    );
-    const currencySuffix = source.match(
-      /\b(\d[\d,]*(?:\.\d+)?)\s*(k|lakh|lac)?\s*(?:৳|bdt|tk\.?|taka)\b/i
-    );
-    const budgetWord = source.match(
-      /\b(?:budget|under|within|below|max(?:imum)?|up\s*to)\s*(?:of|is|:)?\s*(?:৳|bdt|tk\.?|taka)?\s*(\d[\d,]*(?:\.\d+)?)\s*(k|lakh|lac)?\b/i
-    );
-
-    const match = currencyPrefix || currencySuffix || budgetWord;
-    if (match) {
-      const parsed = parseNumericToken(match[1], match[2]);
-      if (parsed && parsed >= 500) {
-        budgetBdt = parsed;
-        break;
-      }
+    const extracted = extractBudgetFromText(source);
+    if (extracted !== null) {
+      budgetBdt = extracted;
+      break;
     }
   }
 
-  const lower = message.toLowerCase();
-  const categoryHints = [];
-  const categoryKeywords = [
-    { hint: "wedding", pattern: /\b(wedding|holud|nikah|reception|bridal|marriage)\b/i },
-    { hint: "corporate", pattern: /\b(corporate|office|seminar|conference|meeting|agm|lunch\s*box|executive)\b/i },
-    { hint: "birthday", pattern: /\b(birthday|kids|party|anniversary)\b/i },
-    { hint: "outdoor", pattern: /\b(outdoor|bbq|grill|picnic|garden|rooftop|retreat)\b/i },
-    { hint: "family", pattern: /\b(family|dawat|reunion|aqiqah|milad|homestyle)\b/i },
-  ];
-  for (const entry of categoryKeywords) {
-    if (entry.pattern.test(lower)) {
-      categoryHints.push(entry.hint);
+  let categoryHints = [];
+  for (const source of sources) {
+    const extracted = extractCategoryHintsFromText(source);
+    if (extracted.length > 0) {
+      categoryHints = extracted;
+      break;
     }
   }
+
+  const category = categoryHints[0] || null;
 
   return {
     guestCount,
     budgetBdt,
+    budget: budgetBdt,
+    category,
+    eventType: category,
     categoryHints,
   };
 }
@@ -248,7 +316,18 @@ export async function buildLiveCatalogContext(criteria = {}) {
     }
   }
 
-  const { guestCount = null, budgetBdt = null } = criteria;
+  const { guestCount = null } = criteria;
+  const rawBudget =
+    criteria.budgetBdt !== undefined && criteria.budgetBdt !== null
+      ? criteria.budgetBdt
+      : criteria.budget ?? null;
+  const budgetBdt =
+    rawBudget !== null && Number.isFinite(Number(rawBudget))
+      ? Number(rawBudget)
+      : null;
+  const budgetMinor =
+    budgetBdt !== null ? Math.round(budgetBdt * 100) : null;
+
   const packagesSummary = [];
   const promptRecords = [];
 
@@ -256,7 +335,6 @@ export async function buildLiveCatalogContext(criteria = {}) {
     const categoryDoc = categoryMap[String(pkg.categoryId)] || null;
     const managerDoc = managerMap[String(pkg.managerId)] || null;
 
-    // Exclude packages owned by deactivated/non-manager accounts or inactive categories
     if (!categoryDoc || !managerDoc) {
       continue;
     }
@@ -272,19 +350,28 @@ export async function buildLiveCatalogContext(criteria = {}) {
       100
     );
     const pricePerPerson = Number(pkg.pricePerPerson) || 0;
+    const pricePerPersonMinor = Math.round(pricePerPerson * 100);
     const minGuests = Number(pkg.minGuests) || 1;
-    const minTotalCost = Math.round(pricePerPerson * minGuests);
+    const minTotalCostMinor = pricePerPersonMinor * minGuests;
+    const minTotalCost = Number((minTotalCostMinor / 100).toFixed(2));
 
     const meetsMinGuests =
       guestCount !== null ? guestCount >= minGuests : null;
+    const computedTotalMinor =
+      guestCount !== null ? pricePerPersonMinor * guestCount : null;
     const computedTotalForGuests =
-      guestCount !== null ? Math.round(pricePerPerson * guestCount) : null;
-    const withinBudget =
-      budgetBdt !== null
-        ? guestCount !== null
-          ? Boolean(meetsMinGuests && computedTotalForGuests <= budgetBdt)
-          : minTotalCost <= budgetBdt
+      computedTotalMinor !== null
+        ? Number((computedTotalMinor / 100).toFixed(2))
         : null;
+    const withinBudget =
+      budgetMinor !== null
+        ? guestCount !== null
+          ? Boolean(meetsMinGuests && computedTotalMinor <= budgetMinor)
+          : minTotalCostMinor <= budgetMinor
+        : null;
+    const isEligible =
+      (guestCount === null || meetsMinGuests === true) &&
+      (budgetMinor === null || withinBudget === true);
 
     const menuItems = Array.isArray(pkg.menuItems)
       ? pkg.menuItems.slice(0, 12).map((item) => ({
@@ -304,6 +391,7 @@ export async function buildLiveCatalogContext(criteria = {}) {
       pricePerPerson,
       minGuests,
       minTotalCost,
+      isEligible,
       ...(guestCount !== null
         ? {
             guestCount,
@@ -311,7 +399,7 @@ export async function buildLiveCatalogContext(criteria = {}) {
             estimatedTotal: meetsMinGuests ? computedTotalForGuests : null,
           }
         : {}),
-      ...(budgetBdt !== null ? { withinBudget } : {}),
+      ...(budgetMinor !== null ? { withinBudget } : {}),
     });
 
     promptRecords.push({
@@ -331,7 +419,7 @@ export async function buildLiveCatalogContext(criteria = {}) {
               : null,
           }
         : {}),
-      ...(budgetBdt !== null ? { fitsRequestedBudget: withinBudget } : {}),
+      ...(budgetMinor !== null ? { fitsRequestedBudget: withinBudget } : {}),
       menuItems,
     });
   }
@@ -427,17 +515,35 @@ function extractReplyText(response) {
   return "";
 }
 
-function matchSuggestedPackages(replyText, packagesSummary) {
-  if (!replyText || !packagesSummary.length) {
+export function matchSuggestedPackages(replyText, packagesSummary) {
+  if (!replyText || !Array.isArray(packagesSummary) || !packagesSummary.length) {
+    return [];
+  }
+
+  const eligibleCatalog = packagesSummary.filter((pkg) => {
+    if (!pkg) return false;
+    if (typeof pkg.isEligible === "boolean" && !pkg.isEligible) {
+      return false;
+    }
+    if (typeof pkg.meetsMinGuests === "boolean" && !pkg.meetsMinGuests) {
+      return false;
+    }
+    if (typeof pkg.withinBudget === "boolean" && !pkg.withinBudget) {
+      return false;
+    }
+    return true;
+  });
+
+  if (!eligibleCatalog.length) {
     return [];
   }
 
   const lowerReply = replyText.toLowerCase();
-  return packagesSummary
+  return eligibleCatalog
     .filter(
       (pkg) =>
-        lowerReply.includes(pkg.id.toLowerCase()) ||
-        lowerReply.includes(pkg.name.toLowerCase())
+        (pkg.id && lowerReply.includes(String(pkg.id).toLowerCase())) ||
+        (pkg.name && lowerReply.includes(String(pkg.name).toLowerCase()))
     )
     .slice(0, 5)
     .map((pkg) => ({

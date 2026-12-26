@@ -2,7 +2,6 @@ import { ObjectId } from "mongodb";
 import { getDB } from "../config/db.js";
 import { formatBooking } from "./bookingController.js";
 
-// GET /api/analytics/customer
 export async function getCustomerAnalytics(req, res, next) {
   try {
     const db = getDB();
@@ -105,6 +104,7 @@ export async function getCustomerAnalytics(req, res, next) {
                         $dateToString: {
                           format: "%Y-%m",
                           date: { $ifNull: ["$paidAt", "$createdAt"] },
+                          timezone: "Asia/Dhaka",
                         },
                       },
                       amount: { $sum: "$amount" },
@@ -182,7 +182,6 @@ export async function getCustomerAnalytics(req, res, next) {
   }
 }
 
-// GET /api/analytics/manager
 export async function getManagerAnalytics(req, res, next) {
   try {
     const db = getDB();
@@ -366,6 +365,7 @@ export async function getManagerAnalytics(req, res, next) {
                       $dateToString: {
                         format: "%Y-%m",
                         date: { $ifNull: ["$paidAt", "$createdAt"] },
+                        timezone: "Asia/Dhaka",
                       },
                     },
                     revenue: { $sum: "$amount" },
@@ -422,7 +422,6 @@ export async function getManagerAnalytics(req, res, next) {
   }
 }
 
-// GET /api/analytics/admin
 export async function getAdminAnalytics(req, res, next) {
   try {
     const db = getDB();
@@ -534,6 +533,7 @@ export async function getAdminAnalytics(req, res, next) {
                       $dateToString: {
                         format: "%Y-%m",
                         date: "$createdAt",
+                        timezone: "Asia/Dhaka",
                       },
                     },
                     bookings: { $sum: 1 },
@@ -616,6 +616,7 @@ export async function getAdminAnalytics(req, res, next) {
                       $dateToString: {
                         format: "%Y-%m",
                         date: { $ifNull: ["$paidAt", "$createdAt"] },
+                        timezone: "Asia/Dhaka",
                       },
                     },
                     revenue: { $sum: "$amount" },

@@ -526,48 +526,140 @@ export async function markPaymentPaidAtomic({
   }
 }
 
-async function reconcilePendingAttemptWithGateway(sslcz, pendingPayment) {
-  if (!sslcz || !pendingPayment?.transactionId) {
-    return { settled: false };
+const GATEWAY_PENDING_STATUSES = new Set([
+  "PENDING",
+  "PROCESSING",
+  "IN_PROGRESS",
+  "ON_HOLD",
+  "INITIATED",
+]);
+
+const GATEWAY_FAILED_STATUSES = new Set([
+  "FAILED",
+  "CANCELLED",
+  "CANCELED",
+  "EXPIRED",
+  "UNATTEMPTED",
+  "INVALID_TRANSACTION",
+]);
+
+export async function reconcilePendingAttemptWithGateway(sslcz, pendingPayment) {
+  if (
+    !sslcz ||
+    typeof sslcz.transactionQueryByTransactionId !== "function" ||
+    !pendingPayment?.transactionId
+  ) {
+    return { outcome: "unknown", settled: false };
   }
 
   try {
-    if (typeof sslcz.transactionQueryByTransactionId !== "function") {
-      return { settled: false };
-    }
-
+    const expectedTranId = String(pendingPayment.transactionId).trim();
     const queryResult = await sslcz.transactionQueryByTransactionId({
-      tran_id: pendingPayment.transactionId,
+      tran_id: expectedTranId,
     });
 
-    const elements = Array.isArray(queryResult?.element)
-      ? queryResult.element
-      : queryResult && typeof queryResult === "object"
-        ? [queryResult]
-        : [];
+    if (
+      !queryResult ||
+      typeof queryResult !== "object" ||
+      queryResult instanceof Error ||
+      Array.isArray(queryResult)
+    ) {
+      return { outcome: "unknown", settled: false };
+    }
 
-    for (const candidate of elements) {
+    if (
+      queryResult.APIConnect !== undefined &&
+      String(queryResult.APIConnect).toUpperCase() !== "DONE"
+    ) {
+      return { outcome: "unknown", settled: false };
+    }
+
+    let elements = null;
+    if (Array.isArray(queryResult.element)) {
+      elements = queryResult.element;
+    } else if (
+      queryResult.element === undefined &&
+      typeof queryResult.status === "string" &&
+      String(queryResult.tran_id || "").trim() === expectedTranId
+    ) {
+      elements = [queryResult];
+    } else if (
+      queryResult.element === undefined &&
+      String(queryResult.APIConnect || "").toUpperCase() === "DONE" &&
+      queryResult.no_of_trans_found !== undefined &&
+      Number(queryResult.no_of_trans_found) === 0
+    ) {
+      return { outcome: "failed", settled: false };
+    } else {
+      return { outcome: "unknown", settled: false };
+    }
+
+    const matchingCandidates = elements.filter(
+      (item) =>
+        item &&
+        typeof item === "object" &&
+        !(item instanceof Error) &&
+        typeof item.status === "string" &&
+        item.status.trim() !== "" &&
+        String(item.tran_id || "").trim() === expectedTranId
+    );
+
+    if (!matchingCandidates.length) {
       if (
-        isVerifiedGatewayPayload(
-          candidate,
-          pendingPayment,
-          pendingPayment.transactionId
-        )
+        String(queryResult.APIConnect || "").toUpperCase() === "DONE" &&
+        queryResult.no_of_trans_found !== undefined &&
+        Number(queryResult.no_of_trans_found) === 0
       ) {
+        return { outcome: "failed", settled: false };
+      }
+      return { outcome: "unknown", settled: false };
+    }
+
+    let sawPending = false;
+    let allTerminalFailed = true;
+
+    for (const candidate of matchingCandidates) {
+      const gatewayStatus = candidate.status.trim().toUpperCase();
+
+      if (gatewayStatus === "VALID" || gatewayStatus === "VALIDATED") {
+        if (
+          !isVerifiedGatewayPayload(candidate, pendingPayment, expectedTranId)
+        ) {
+          return { outcome: "unknown", settled: false };
+        }
+
         await markPaymentPaidAtomic({
-          transactionId: pendingPayment.transactionId,
+          transactionId: expectedTranId,
           valId: candidate.val_id || "",
           bankTranId: candidate.bank_tran_id || "",
           cardType: candidate.card_type || "",
         });
-        return { settled: true };
+        return { outcome: "paid", settled: true };
+      }
+
+      if (GATEWAY_PENDING_STATUSES.has(gatewayStatus)) {
+        sawPending = true;
+        allTerminalFailed = false;
+        continue;
+      }
+
+      if (!GATEWAY_FAILED_STATUSES.has(gatewayStatus)) {
+        allTerminalFailed = false;
       }
     }
-  } catch {
-    // Gateway query errors do not mark a payment paid; caller proceeds conservatively
-  }
 
-  return { settled: false };
+    if (sawPending) {
+      return { outcome: "pending", settled: false };
+    }
+
+    if (allTerminalFailed) {
+      return { outcome: "failed", settled: false };
+    }
+
+    return { outcome: "unknown", settled: false };
+  } catch {
+    return { outcome: "unknown", settled: false };
+  }
 }
 
 export async function initiatePayment(req, res, next) {
@@ -652,7 +744,6 @@ export async function initiatePayment(req, res, next) {
     const sslcz = getSslCommerz();
     const now = new Date();
 
-    // Check any existing pending checkout session for this booking
     const existingPendingList = await paymentsCollection
       .find({
         bookingId: String(booking._id),
@@ -695,20 +786,39 @@ export async function initiatePayment(req, res, next) {
         });
       }
 
-      // Expired or abandoned pending session: reconcile with gateway before releasing
       const reconciliation = await reconcilePendingAttemptWithGateway(
         sslcz,
         pendingAttempt
       );
-      if (reconciliation.settled) {
+      if (reconciliation.outcome === "paid") {
         return res.status(409).json({
           success: false,
           message: "This booking has already been paid and verified",
         });
       }
 
-      await paymentsCollection.updateOne(
-        { _id: pendingAttempt._id, status: "pending" },
+      if (reconciliation.outcome === "pending") {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Your previous payment attempt is still pending confirmation at SSLCommerz. Please wait a moment and retry.",
+        });
+      }
+
+      if (reconciliation.outcome !== "failed") {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Your previous payment attempt is pending gateway verification. Please wait a moment and retry to avoid a duplicate charge.",
+        });
+      }
+
+      const expiredRes = await paymentsCollection.updateOne(
+        {
+          _id: pendingAttempt._id,
+          transactionId: pendingAttempt.transactionId,
+          status: "pending",
+        },
         {
           $set: {
             status: "failed",
@@ -718,25 +828,27 @@ export async function initiatePayment(req, res, next) {
         }
       );
 
-      await bookingsCollection.updateOne(
-        {
-          _id: booking._id,
-          activeCheckoutTranId: pendingAttempt.transactionId,
-        },
-        {
-          $set: {
-            activeCheckoutTranId: null,
-            activeCheckoutExpiresAt: null,
-            updatedAt: now,
+      if (expiredRes.modifiedCount > 0) {
+        await bookingsCollection.updateOne(
+          {
+            _id: booking._id,
+            activeCheckoutTranId: pendingAttempt.transactionId,
+            paymentStatus: { $nin: ["paid", "refunded"] },
           },
-        }
-      );
+          {
+            $set: {
+              activeCheckoutTranId: null,
+              activeCheckoutExpiresAt: null,
+              updatedAt: now,
+            },
+          }
+        );
+      }
     }
 
     const transactionId = generateTransactionId();
     const expiresAt = new Date(now.getTime() + CHECKOUT_TTL_MS);
 
-    // Atomically claim the single active checkout slot on the booking
     const claimedBooking = await bookingsCollection.findOneAndUpdate(
       {
         _id: booking._id,
@@ -969,7 +1081,6 @@ export async function handleSslSuccess(req, res) {
     const isValid = isVerifiedGatewayPayload(validated, payment, tran_id);
 
     if (!isValid) {
-      // Do NOT alter existing pending/paid/refunded records on an unverified callback
       return res.redirect(
         303,
         `${env.clientUrl}/payment/fail?tranId=${encodeURIComponent(tran_id)}&reason=verification_failed`
@@ -1075,7 +1186,10 @@ export async function handleSslIpn(req, res) {
   }
 }
 
-async function markPaymentFailedIfUnpaid(tran_id, reason = "Gateway reported failure") {
+export async function markPaymentFailedIfUnpaid(
+  tran_id,
+  reason = "Gateway reported failure"
+) {
   if (!tran_id) {
     return null;
   }
@@ -1085,28 +1199,36 @@ async function markPaymentFailedIfUnpaid(tran_id, reason = "Gateway reported fai
     .collection("payments")
     .findOne({ transactionId: tran_id });
 
-  if (!payment || payment.status === "paid" || payment.status === "refunded") {
+  if (!payment || payment.status !== "pending") {
     return payment;
   }
 
-  // Reconcile with SSLCommerz first so a forged fail/cancel POST cannot cancel a paid transaction
-  try {
+  if (env.sslcommerzStoreId && env.sslcommerzStorePassword) {
     const sslcz = getSslCommerz();
     const reconciliation = await reconcilePendingAttemptWithGateway(
       sslcz,
       payment
     );
-    if (reconciliation.settled) {
+    if (reconciliation.outcome === "paid") {
+      return (
+        (await db
+          .collection("payments")
+          .findOne({ transactionId: tran_id })) || payment
+      );
+    }
+    if (reconciliation.outcome === "pending") {
       return payment;
     }
-  } catch {
-    // Proceed if gateway credentials unavailable in local test
   }
 
   const now = new Date();
 
   const failRes = await db.collection("payments").updateOne(
-    { _id: payment._id, status: { $nin: ["paid", "refunded"] } },
+    {
+      _id: payment._id,
+      transactionId: tran_id,
+      status: "pending",
+    },
     {
       $set: {
         status: "failed",
@@ -1120,6 +1242,7 @@ async function markPaymentFailedIfUnpaid(tran_id, reason = "Gateway reported fai
     await db.collection("bookings").updateOne(
       {
         _id: new ObjectId(String(payment.bookingId)),
+        activeCheckoutTranId: tran_id,
         paymentStatus: { $nin: ["paid", "refunded"] },
       },
       {
@@ -1133,7 +1256,11 @@ async function markPaymentFailedIfUnpaid(tran_id, reason = "Gateway reported fai
     );
   }
 
-  return payment;
+  return (
+    (await db
+      .collection("payments")
+      .findOne({ transactionId: tran_id })) || payment
+  );
 }
 
 export async function handleSslFail(req, res) {
