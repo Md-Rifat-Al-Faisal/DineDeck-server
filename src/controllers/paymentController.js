@@ -859,7 +859,8 @@ export async function initiatePayment(req, res, next) {
         });
       }
 
-      if (reconciliation.outcome !== "failed") {
+      const isExpired = expiresAt.getTime() <= now.getTime();
+      if (reconciliation.outcome !== "failed" && !isExpired) {
         return res.status(409).json({
           success: false,
           message:
