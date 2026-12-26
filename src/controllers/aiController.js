@@ -662,7 +662,7 @@ export async function chatWithAssistant(req, res, next) {
         config: {
           systemInstruction,
           temperature: 0.3,
-          maxOutputTokens: 650,
+          maxOutputTokens: 1024,
         },
       },
       AI_REQUEST_TIMEOUT_MS
