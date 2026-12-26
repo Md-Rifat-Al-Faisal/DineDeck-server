@@ -544,16 +544,69 @@ const GATEWAY_FAILED_STATUSES = new Set([
 ]);
 
 export async function reconcilePendingAttemptWithGateway(sslcz, pendingPayment) {
-  if (
-    !sslcz ||
-    typeof sslcz.transactionQueryByTransactionId !== "function" ||
-    !pendingPayment?.transactionId
-  ) {
+  if (!sslcz || !pendingPayment?.transactionId) {
     return { outcome: "unknown", settled: false };
   }
 
+  const expectedTranId = String(pendingPayment.transactionId).trim();
+
+  async function queryBySessionFallback() {
+    if (
+      typeof sslcz.transactionQueryBySessionId !== "function" ||
+      !pendingPayment?.sessionKey
+    ) {
+      return { outcome: "unknown", settled: false };
+    }
+
+    try {
+      const sessionRes = await sslcz.transactionQueryBySessionId({
+        sessionkey: String(pendingPayment.sessionKey).trim(),
+      });
+
+      if (
+        !sessionRes ||
+        typeof sessionRes !== "object" ||
+        sessionRes instanceof Error ||
+        Array.isArray(sessionRes)
+      ) {
+        return { outcome: "unknown", settled: false };
+      }
+
+      const sessionStatus = String(sessionRes.status || "").trim().toUpperCase();
+
+      if (sessionStatus === "VALID" || sessionStatus === "VALIDATED") {
+        if (!isVerifiedGatewayPayload(sessionRes, pendingPayment, expectedTranId)) {
+          return { outcome: "unknown", settled: false };
+        }
+
+        await markPaymentPaidAtomic({
+          transactionId: expectedTranId,
+          valId: sessionRes.val_id || "",
+          bankTranId: sessionRes.bank_tran_id || "",
+          cardType: sessionRes.card_type || "",
+        });
+        return { outcome: "paid", settled: true };
+      }
+
+      if (GATEWAY_PENDING_STATUSES.has(sessionStatus)) {
+        return { outcome: "pending", settled: false };
+      }
+
+      if (GATEWAY_FAILED_STATUSES.has(sessionStatus)) {
+        return { outcome: "failed", settled: false };
+      }
+
+      return { outcome: "unknown", settled: false };
+    } catch {
+      return { outcome: "unknown", settled: false };
+    }
+  }
+
+  if (typeof sslcz.transactionQueryByTransactionId !== "function") {
+    return queryBySessionFallback();
+  }
+
   try {
-    const expectedTranId = String(pendingPayment.transactionId).trim();
     const queryResult = await sslcz.transactionQueryByTransactionId({
       tran_id: expectedTranId,
     });
@@ -562,16 +615,17 @@ export async function reconcilePendingAttemptWithGateway(sslcz, pendingPayment) 
       !queryResult ||
       typeof queryResult !== "object" ||
       queryResult instanceof Error ||
-      Array.isArray(queryResult)
+      Array.isArray(queryResult) ||
+      queryResult.success === false
     ) {
-      return { outcome: "unknown", settled: false };
+      return queryBySessionFallback();
     }
 
     if (
       queryResult.APIConnect !== undefined &&
       String(queryResult.APIConnect).toUpperCase() !== "DONE"
     ) {
-      return { outcome: "unknown", settled: false };
+      return queryBySessionFallback();
     }
 
     let elements = null;
@@ -591,7 +645,7 @@ export async function reconcilePendingAttemptWithGateway(sslcz, pendingPayment) 
     ) {
       return { outcome: "failed", settled: false };
     } else {
-      return { outcome: "unknown", settled: false };
+      return queryBySessionFallback();
     }
 
     const matchingCandidates = elements.filter(
@@ -612,7 +666,7 @@ export async function reconcilePendingAttemptWithGateway(sslcz, pendingPayment) 
       ) {
         return { outcome: "failed", settled: false };
       }
-      return { outcome: "unknown", settled: false };
+      return queryBySessionFallback();
     }
 
     let sawPending = false;
@@ -656,9 +710,9 @@ export async function reconcilePendingAttemptWithGateway(sslcz, pendingPayment) 
       return { outcome: "failed", settled: false };
     }
 
-    return { outcome: "unknown", settled: false };
+    return queryBySessionFallback();
   } catch {
-    return { outcome: "unknown", settled: false };
+    return queryBySessionFallback();
   }
 }
 
