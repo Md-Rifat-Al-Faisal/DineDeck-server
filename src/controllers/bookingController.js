@@ -348,7 +348,30 @@ export async function createBooking(req, res, next) {
       updatedAt: now,
     };
 
-    const result = await db.collection("bookings").insertOne(newBooking);
+    let result;
+    try {
+      result = await db.collection("bookings").insertOne(newBooking);
+    } catch (err) {
+      if (
+        err?.code === 11000 &&
+        idempotencyKey &&
+        String(err?.message || "").includes("uniq_booking_customer_idempotency")
+      ) {
+        const existingIdempotent = await db.collection("bookings").findOne({
+          customerId: req.user.id,
+          idempotencyKey,
+        });
+        if (existingIdempotent) {
+          const [enrichedExisting] = await enrichBookings([existingIdempotent]);
+          return res.status(200).json({
+            success: true,
+            message: "Booking request already recorded",
+            data: enrichedExisting,
+          });
+        }
+      }
+      throw err;
+    }
     const createdBookingId = String(result.insertedId);
 
     await Promise.all([

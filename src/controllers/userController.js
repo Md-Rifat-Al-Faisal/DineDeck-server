@@ -411,6 +411,43 @@ export async function getUserById(req, res, next) {
           .toArray(),
       ]);
 
+      const uniqueCustomerIds = [
+        ...new Set(
+          bookings
+            .map((b) => (b.customerId ? String(b.customerId) : ""))
+            .filter(Boolean)
+        ),
+      ];
+      const customerObjectIds = uniqueCustomerIds
+        .filter((cid) => ObjectId.isValid(cid))
+        .map((cid) => new ObjectId(cid));
+
+      const customerDocs = uniqueCustomerIds.length
+        ? await db
+            .collection("user")
+            .find({
+              $or: [
+                ...(customerObjectIds.length
+                  ? [{ _id: { $in: customerObjectIds } }]
+                  : []),
+                { _id: { $in: uniqueCustomerIds } },
+                { id: { $in: uniqueCustomerIds } },
+              ],
+            })
+            .toArray()
+        : [];
+
+      const customerNameMap = {};
+      for (const cust of customerDocs) {
+        const resolvedName = cust.name || "";
+        if (resolvedName) {
+          customerNameMap[String(cust._id)] = resolvedName;
+          if (cust.id) {
+            customerNameMap[String(cust.id)] = resolvedName;
+          }
+        }
+      }
+
       return res.status(200).json({
         success: true,
         data: {
@@ -427,11 +464,12 @@ export async function getUserById(req, res, next) {
           })),
           bookings: bookings.map((b) => ({
             id: String(b._id),
-            packageName: b.packageSnapshot?.name || "Package",
-            customerName: b.customerSnapshot?.name || "Customer",
+            packageName: b.packageNameSnapshot || "Package",
+            customerName:
+              customerNameMap[String(b.customerId)] || "Customer",
             eventDate: b.eventDate || null,
             guestCount: Number(b.guestCount) || 0,
-            totalPrice: Number(b.totalPrice) || 0,
+            totalPrice: Number(b.totalAmount ?? 0) || 0,
             status: b.status || "pending",
             paymentStatus: b.paymentStatus || "unpaid",
             createdAt: b.createdAt || null,

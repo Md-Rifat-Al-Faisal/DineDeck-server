@@ -232,8 +232,29 @@ export async function toggleWishlistPackage(req, res, next) {
     }
 
     const db = getDB();
+    const customerId = String(req.user.id);
+    const packageObjectId = new ObjectId(rawPackageId);
+    const packageId = String(packageObjectId);
+    const wishlistsCollection = db.collection("wishlists");
+
+    const existing = await wishlistsCollection.findOneAndDelete({
+      customerId,
+      packageId,
+    });
+
+    if (existing) {
+      return res.status(200).json({
+        success: true,
+        saved: false,
+        data: {
+          saved: false,
+          packageId,
+        },
+      });
+    }
+
     const pkg = await db.collection("packages").findOne({
-      _id: new ObjectId(rawPackageId),
+      _id: packageObjectId,
       isActive: true,
       isAdminHidden: { $ne: true },
       isDeleted: { $ne: true },
@@ -267,26 +288,6 @@ export async function toggleWishlistPackage(req, res, next) {
       return res.status(404).json({
         success: false,
         message: "Catering package is currently unavailable",
-      });
-    }
-
-    const customerId = String(req.user.id);
-    const packageId = String(pkg._id);
-    const wishlistsCollection = db.collection("wishlists");
-
-    const existing = await wishlistsCollection.findOneAndDelete({
-      customerId,
-      packageId,
-    });
-
-    if (existing) {
-      return res.status(200).json({
-        success: true,
-        saved: false,
-        data: {
-          saved: false,
-          packageId,
-        },
       });
     }
 

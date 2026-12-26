@@ -200,12 +200,19 @@ export async function updateCategory(req, res, next) {
 
     if (typeof body.name === "string") {
       const name = body.name.trim();
-      const slug = slugify(name);
 
-      if (!name || !slug) {
+      if (!name || name.length > 80) {
         return res.status(400).json({
           success: false,
-          message: "Category name cannot be empty",
+          message: "Category name is required (max 80 characters)",
+        });
+      }
+
+      const slug = slugify(name);
+      if (!slug) {
+        return res.status(400).json({
+          success: false,
+          message: "Category name must contain letters or numbers",
         });
       }
 
@@ -226,11 +233,32 @@ export async function updateCategory(req, res, next) {
     }
 
     if (typeof body.description === "string") {
-      updates.description = body.description.trim();
+      const trimmedDescription = body.description.trim();
+      if (trimmedDescription.length > 500) {
+        return res.status(400).json({
+          success: false,
+          message: "Category description must not exceed 500 characters",
+        });
+      }
+      updates.description = trimmedDescription;
     }
 
     if (typeof body.image === "string") {
-      updates.image = body.image.trim();
+      const trimmedImage = body.image.trim();
+      if (trimmedImage) {
+        try {
+          const parsed = new URL(trimmedImage);
+          if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+            throw new Error("Invalid scheme");
+          }
+        } catch {
+          return res.status(400).json({
+            success: false,
+            message: "Category image must be a valid http(s) URL",
+          });
+        }
+      }
+      updates.image = trimmedImage;
     }
 
     if (typeof body.isActive === "boolean") {

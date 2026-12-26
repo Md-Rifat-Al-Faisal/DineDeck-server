@@ -64,6 +64,8 @@ Backend REST API for **DineDeck**, a three-role (`customer`, `manager`, `admin`)
 | `SSLCOMMERZ_IS_LIVE` | `false` for SSLCommerz Sandbox, `true` for Live | `false` |
 | `GEMINI_API_KEY` | Server-only Google Gemini API key | — |
 | `GEMINI_MODEL` | Gemini model identifier | `gemini-2.5-flash` |
+| `RESEND_API_KEY` | Optional Resend API key for transactional booking & payment emails | — |
+| `EMAIL_FROM` | Optional verified sender identity for Resend transactional emails | `DineDeck <onboarding@resend.dev>` |
 
 ## Seed Scripts
 
@@ -92,5 +94,6 @@ npm run seed:packages
 | `/api/analytics` | Challenge 3 MongoDB `$facet` aggregation pipelines for Customer, Manager, and Admin dashboards |
 | `/api/reviews` | Post-payment verified reviews (`POST /api/reviews`), public package reviews, and verified homepage testimonials (`GET /api/reviews/featured`) |
 | `/api/notifications` | Role-scoped booking & payment notifications with unread counts and read tracking |
+| `/api/wishlist` | Customer-scoped catering package wishlist listing, saved-IDs lookup, and toggle add/remove |
 | `/api/inquiries` | Validated & rate-limited Contact and Catering Partner onboarding inquiry persistence |
 | `/api/ai` | Grounded Gemini AI concierge with deterministic guest-count and BDT budget eligibility calculations |
