@@ -60,4 +60,6 @@ export const env = {
   sslcommerzIsLive: process.env.SSLCOMMERZ_IS_LIVE === "true",
   geminiApiKey: process.env.GEMINI_API_KEY || "",
   geminiModel: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+  resendApiKey: process.env.RESEND_API_KEY || "",
+  emailFrom: process.env.EMAIL_FROM || "DineDeck <onboarding@resend.dev>",
 };

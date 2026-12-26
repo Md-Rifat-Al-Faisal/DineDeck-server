@@ -1,6 +1,12 @@
 import { ObjectId } from "mongodb";
 import { getDB } from "../config/db.js";
 import { createNotification } from "./notificationController.js";
+import {
+  sendEmail,
+  buildCustomerBookingCreatedEmail,
+  buildManagerNewBookingEmail,
+  buildBookingDecisionEmail,
+} from "../utils/sendEmail.js";
 
 const NEXT_EVENT_STATUS = {
   confirmed: "preparation",
@@ -372,6 +378,45 @@ export async function createBooking(req, res, next) {
       { ...newBooking, _id: result.insertedId },
     ]);
 
+    const customerEmail = enriched?.customer?.email || req.user.email || "";
+    const customerName = enriched?.customer?.name || req.user.name || "";
+    const managerEmail = enriched?.manager?.email || managerDoc?.email || "";
+    const managerName =
+      enriched?.manager?.businessName ||
+      enriched?.manager?.name ||
+      managerDoc?.businessName ||
+      managerDoc?.name ||
+      "";
+
+    if (customerEmail) {
+      void sendEmail({
+        to: customerEmail,
+        ...buildCustomerBookingCreatedEmail({
+          customerName,
+          bookingId: createdBookingId,
+          packageName: pkg.name || "",
+          eventDate,
+          guestCount,
+          totalAmount,
+        }),
+      });
+    }
+
+    if (managerEmail) {
+      void sendEmail({
+        to: managerEmail,
+        ...buildManagerNewBookingEmail({
+          managerName,
+          customerName,
+          bookingId: createdBookingId,
+          packageName: pkg.name || "",
+          eventDate,
+          guestCount,
+          totalAmount,
+        }),
+      });
+    }
+
     res.status(201).json({
       success: true,
       message: "Booking request submitted successfully",
@@ -716,6 +761,22 @@ export async function respondToBookingRequest(req, res, next) {
     }).catch(() => {});
 
     const [enriched] = await enrichBookings([updated]);
+
+    if (enriched?.customer?.email) {
+      void sendEmail({
+        to: enriched.customer.email,
+        ...buildBookingDecisionEmail({
+          customerName: enriched.customer.name || "",
+          bookingId: String(updated._id),
+          packageName: pkgLabel,
+          eventDate: updated.eventDate,
+          guestCount: updated.guestCount,
+          totalAmount: updated.totalAmount,
+          status: nextStatus,
+          note,
+        }),
+      });
+    }
 
     res.status(200).json({
       success: true,

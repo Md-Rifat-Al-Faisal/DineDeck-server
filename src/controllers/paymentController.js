@@ -5,6 +5,11 @@ import { env } from "../config/env.js";
 import { getDB, getClient } from "../config/db.js";
 import { enrichBookings } from "./bookingController.js";
 import { createNotification } from "./notificationController.js";
+import {
+  sendEmail,
+  buildCustomerPaymentReceiptEmail,
+  buildManagerPaymentSettledEmail,
+} from "../utils/sendEmail.js";
 
 const CHECKOUT_TTL_MS = 20 * 60 * 1000;
 const STALE_INIT_GRACE_MS = 60 * 1000;
@@ -275,6 +280,8 @@ export async function markPaymentPaidAtomic({
   const db = getDB();
   const session = getClient().startSession();
   let updatedPayment = null;
+  let newlySettled = false;
+  let settledBooking = null;
 
   try {
     await session.withTransaction(async () => {
@@ -430,6 +437,9 @@ export async function markPaymentPaidAtomic({
         error.statusCode = 409;
         throw error;
       }
+
+      newlySettled = true;
+      settledBooking = booking;
     });
 
     if (updatedPayment?.status === "paid") {
@@ -438,7 +448,7 @@ export async function markPaymentPaidAtomic({
       const bId = String(updatedPayment.bookingId || "");
       const amtText = Number(updatedPayment.amount || 0).toLocaleString();
 
-      await Promise.all([
+      const [, , customerDoc, managerDoc] = await Promise.all([
         createNotification({
           recipientId: String(updatedPayment.customerId),
           bookingId: bId,
@@ -461,7 +471,53 @@ export async function markPaymentPaidAtomic({
           link: "/dashboard/manager/payments",
           createdAt: paidTs,
         }).catch(() => {}),
+        newlySettled
+          ? db
+              .collection("user")
+              .findOne(buildUserLookupQuery(String(updatedPayment.customerId)))
+              .catch(() => null)
+          : Promise.resolve(null),
+        newlySettled
+          ? db
+              .collection("user")
+              .findOne(buildUserLookupQuery(String(updatedPayment.managerId)))
+              .catch(() => null)
+          : Promise.resolve(null),
       ]);
+
+      if (newlySettled) {
+        const pkgName =
+          settledBooking?.packageNameSnapshot || "Catering Service";
+        const customerName = customerDoc?.name || "";
+        const managerName =
+          managerDoc?.businessName || managerDoc?.name || "";
+
+        if (customerDoc?.email) {
+          void sendEmail({
+            to: customerDoc.email,
+            ...buildCustomerPaymentReceiptEmail({
+              customerName,
+              bookingId: bId,
+              transactionId: tranRef,
+              amount: updatedPayment.amount,
+              packageName: pkgName,
+            }),
+          });
+        }
+
+        if (managerDoc?.email) {
+          void sendEmail({
+            to: managerDoc.email,
+            ...buildManagerPaymentSettledEmail({
+              managerName,
+              customerName,
+              transactionId: tranRef,
+              amount: updatedPayment.amount,
+              packageName: pkgName,
+            }),
+          });
+        }
+      }
     }
 
     return updatedPayment;

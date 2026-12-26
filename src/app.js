@@ -16,6 +16,7 @@ import reviewRoutes from "./routes/reviewRoutes.js";
 import aiRoutes from "./routes/aiRoutes.js";
 import notificationRoutes from "./routes/notificationRoutes.js";
 import inquiryRoutes from "./routes/inquiryRoutes.js";
+import wishlistRoutes from "./routes/wishlistRoutes.js";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -84,6 +85,7 @@ app.use("/api/reviews", reviewRoutes);
 app.use("/api/ai", aiRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/inquiries", inquiryRoutes);
+app.use("/api/wishlist", wishlistRoutes);
 
 // 404 fallback for unmatched routes
 app.use((req, res) => {

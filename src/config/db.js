@@ -90,6 +90,11 @@ async function ensureIndexes(database) {
       keys: { recipientId: 1, readAt: 1, createdAt: -1 },
       options: { name: "idx_notifications_recipient_unread" },
     },
+    {
+      collection: "wishlists",
+      keys: { customerId: 1, packageId: 1 },
+      options: { unique: true, name: "uniq_wishlist_customer_package" },
+    },
   ];
 
   await Promise.all(
