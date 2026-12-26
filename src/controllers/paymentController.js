@@ -935,9 +935,9 @@ export async function initiatePayment(req, res, next) {
       total_amount: authoritativeAmount,
       currency: "BDT",
       tran_id: transactionId,
-      success_url: `${env.serverUrl}/api/payments/sslcommerz/success`,
-      fail_url: `${env.serverUrl}/api/payments/sslcommerz/fail`,
-      cancel_url: `${env.serverUrl}/api/payments/sslcommerz/cancel`,
+      success_url: `${env.serverUrl}/api/payments/sslcommerz/success?tran_id=${encodeURIComponent(transactionId)}`,
+      fail_url: `${env.serverUrl}/api/payments/sslcommerz/fail?tran_id=${encodeURIComponent(transactionId)}`,
+      cancel_url: `${env.serverUrl}/api/payments/sslcommerz/cancel?tran_id=${encodeURIComponent(transactionId)}`,
       ipn_url: `${env.serverUrl}/api/payments/sslcommerz/ipn`,
       shipping_method: "NO",
       num_of_item: 1,
@@ -1050,8 +1050,11 @@ export async function handleSslSuccess(req, res) {
     extractCallbackParams(req);
 
   try {
-    if (!tran_id || !val_id) {
-      return res.redirect(`${env.clientUrl}/payment/fail?reason=invalid_callback`);
+    if (!tran_id) {
+      return res.redirect(
+        303,
+        `${env.clientUrl}/payment/fail?reason=invalid_callback`
+      );
     }
 
     const db = getDB();
@@ -1060,7 +1063,10 @@ export async function handleSslSuccess(req, res) {
       .findOne({ transactionId: tran_id });
 
     if (!payment) {
-      return res.redirect(`${env.clientUrl}/payment/fail?reason=invalid_callback`);
+      return res.redirect(
+        303,
+        `${env.clientUrl}/payment/fail?reason=invalid_callback`
+      );
     }
 
     if (payment.status === "paid") {
@@ -1077,26 +1083,43 @@ export async function handleSslSuccess(req, res) {
       );
     }
 
-    const validated = await getSslCommerz().validate({ val_id });
-    const isValid = isVerifiedGatewayPayload(validated, payment, tran_id);
+    const sslcz = getSslCommerz();
 
-    if (!isValid) {
+    if (val_id) {
+      const validated = await sslcz.validate({ val_id });
+      const isValid = isVerifiedGatewayPayload(validated, payment, tran_id);
+
+      if (isValid) {
+        await markPaymentPaidAtomic({
+          transactionId: tran_id,
+          valId: val_id,
+          bankTranId: validated.bank_tran_id || bank_tran_id || "",
+          cardType: validated.card_type || card_type || "",
+        });
+
+        return res.redirect(
+          303,
+          `${env.clientUrl}/payment/success?tranId=${encodeURIComponent(tran_id)}&bookingId=${encodeURIComponent(payment.bookingId)}`
+        );
+      }
+    }
+
+    // Fallback: verify directly with SSLCommerz Transaction Query API when val_id is absent or unverified
+    const reconciliation = await reconcilePendingAttemptWithGateway(
+      sslcz,
+      payment
+    );
+
+    if (reconciliation.outcome === "paid") {
       return res.redirect(
         303,
-        `${env.clientUrl}/payment/fail?tranId=${encodeURIComponent(tran_id)}&reason=verification_failed`
+        `${env.clientUrl}/payment/success?tranId=${encodeURIComponent(tran_id)}&bookingId=${encodeURIComponent(payment.bookingId)}`
       );
     }
 
-    await markPaymentPaidAtomic({
-      transactionId: tran_id,
-      valId: val_id,
-      bankTranId: validated.bank_tran_id || bank_tran_id || "",
-      cardType: validated.card_type || card_type || "",
-    });
-
     return res.redirect(
       303,
-      `${env.clientUrl}/payment/success?tranId=${encodeURIComponent(tran_id)}&bookingId=${encodeURIComponent(payment.bookingId)}`
+      `${env.clientUrl}/payment/fail?tranId=${encodeURIComponent(tran_id)}&bookingId=${encodeURIComponent(payment.bookingId)}&reason=verification_failed`
     );
   } catch (error) {
     console.error("SSLCommerz success callback error:", error);
@@ -1360,7 +1383,25 @@ export async function getPaymentByTransactionId(req, res, next) {
       });
     }
 
-    const [enrichedPayment] = await enrichPayments([payment]);
+    let currentPayment = payment;
+    if (
+      currentPayment.status === "pending" &&
+      env.sslcommerzStoreId &&
+      env.sslcommerzStorePassword
+    ) {
+      const reconciliation = await reconcilePendingAttemptWithGateway(
+        getSslCommerz(),
+        currentPayment
+      );
+      if (reconciliation.outcome === "paid") {
+        currentPayment =
+          (await db
+            .collection("payments")
+            .findOne({ transactionId: tranId })) || currentPayment;
+      }
+    }
+
+    const [enrichedPayment] = await enrichPayments([currentPayment]);
 
     res.status(200).json({
       success: true,

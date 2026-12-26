@@ -25,10 +25,10 @@ router.post(
 );
 
 // Public SSLCommerz gateway webhook & redirect callbacks
-router.post("/sslcommerz/success", handleSslSuccess);
+router.all("/sslcommerz/success", handleSslSuccess);
 router.post("/sslcommerz/ipn", handleSslIpn);
-router.post("/sslcommerz/fail", handleSslFail);
-router.post("/sslcommerz/cancel", handleSslCancel);
+router.all("/sslcommerz/fail", handleSslFail);
+router.all("/sslcommerz/cancel", handleSslCancel);
 
 // Role-protected payment dashboard listings
 router.get("/mine", requireAuth, requireRole("customer"), listMyPayments);
